@@ -108,6 +108,13 @@ If you are using an [environment file](https://docs.levo.ai/test-your-app/test-a
 
 #### You're ready to go!
 
+## Behaviour of the Levo Test Plan step
+
+* The step fails the build when the Levo CLI exits non-zero (for example when tests fail the configured severity
+  threshold). In Remote Test Run mode set **Fail Severity** to `none` to only fail on run errors.
+* The authorization key is never printed in the console.
+* Mounted folders are created on the agent that runs Docker.
+
 ## LICENSE
 
 Licensed under Apache 2.0, see [LICENSE](LICENSE.md)

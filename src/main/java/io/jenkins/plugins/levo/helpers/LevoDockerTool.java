@@ -16,15 +16,9 @@
 
 package io.jenkins.plugins.levo.helpers;
 
-import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -34,6 +28,7 @@ import org.jenkinsci.plugins.docker.commons.tools.DockerTool;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
 import hudson.EnvVars;
+import hudson.FilePath;
 import hudson.Launcher;
 import hudson.model.Computer;
 import hudson.model.Executor;
@@ -89,19 +84,17 @@ public class LevoDockerTool {
             throw new IllegalStateException("Run has no executor");
         }
         ArgumentListBuilder argb = new ArgumentListBuilder();
-        argb.add(DockerTool.getExecutable(null, currentNode, launcher.getListener(), launchEnv), "run");
+        // --rm: one-off CLI containers would otherwise pile up on the agent.
+        argb.add(DockerTool.getExecutable(null, currentNode, launcher.getListener(), launchEnv), "run", "--rm");
 
-        Path levoConfigPath = Paths.get(workdir, LEVO_CONFIG_FOLDER_NAME);
-        if (!Files.exists(levoConfigPath)) {
-            Files.createDirectory(levoConfigPath);
-        }
-
-        Path levoReportsPath = Paths.get(workdir, LEVO_REPORTS_FOLDER_NAME);
-        if (!Files.exists(levoReportsPath)) {
-            Files.createDirectory(levoReportsPath);
-        }
-        argb.add("-v", levoConfigPath + ":/home/levo/.config/configstore:rw");
-        argb.add("-v", levoReportsPath + ":/home/levo/reports:rw");
+        // Create the mounted folders on the agent that runs Docker, not on the controller.
+        FilePath workspace = new FilePath(launcher.getChannel(), workdir);
+        FilePath levoConfigPath = workspace.child(LEVO_CONFIG_FOLDER_NAME);
+        levoConfigPath.mkdirs();
+        FilePath levoReportsPath = workspace.child(LEVO_REPORTS_FOLDER_NAME);
+        levoReportsPath.mkdirs();
+        argb.add("-v", levoConfigPath.getRemote() + ":/home/levo/.config/configstore:rw");
+        argb.add("-v", levoReportsPath.getRemote() + ":/home/levo/reports:rw");
         argb.add("-v", workdir + ":/home/levo/work:rw");
 
         // If Jenkins agent is running on Linux, set the current user and group ids because Docker volume mounts
@@ -161,16 +154,12 @@ public class LevoDockerTool {
         launcher.getListener().getLogger().println("Pulling latest Levo CLI image...");
         runDockerPull(run, launcher, launchEnv);
         
-        String apiKey = authorizationKey.getPlainText();
-        // Log masked version for security (show first 3 and last 3 chars)
-        String maskedKey = apiKey.length() > 6 
-            ? apiKey.substring(0, 3) + "..." + apiKey.substring(apiKey.length() - 3)
-            : "***";
-        
         ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, null, workdir, baseUrl);
-        argb.add("login", "-k", apiKey, "-o", organizationId);
+        argb.add("login", "-k");
+        argb.addMasked(authorizationKey);
+        argb.add("-o", organizationId);
 
-        launcher.getListener().getLogger().println("Starting launch for: docker run ... login -k " + maskedKey + " -o " + organizationId);
+        launcher.getListener().getLogger().println("Starting launch for: docker run ... login -k ****** -o " + organizationId);
         Launcher.ProcStarter procStarter = launcher.launch();
         int exitCode = procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
         
@@ -179,7 +168,7 @@ public class LevoDockerTool {
         }
     }
 
-    public static void runLevoConformanceTest(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir, String target, String schema) throws IOException, InterruptedException {
+    public static int runLevoConformanceTest(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir, String target, String schema) throws IOException, InterruptedException {
         ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, buildEnv, workdir, null);
 
         argb.add("test-conformance", "--target-url", target, "--schema", schema);
@@ -187,8 +176,9 @@ public class LevoDockerTool {
         launcher.getListener().getLogger().println("Starting launch for: " + argb.toString());
         Launcher.ProcStarter procStarter = launcher.launch();
         try {
-            procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
+            int exitCode = procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
             afterRunCleanUp(run, launcher, launchEnv, workdir, null, launcher.getListener());
+            return exitCode;
         } catch (InterruptedException e) {
             // Job aborted
             afterRunCleanUp(run, launcher, launchEnv, workdir, null, launcher.getListener());
@@ -196,7 +186,8 @@ public class LevoDockerTool {
         }
     }
 
-    public static void runLevoTestPlan(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir, String target, String testPlan, @Nullable String appName, @Nullable String env, @Nullable String categories, @Nullable String dataSource, @Nullable String testUsers, @Nullable String environment, Boolean generateJUnitReports, String extraCLIArgs, @Nullable String organizationId, @Nullable String baseUrl) throws IOException, InterruptedException {
+    /** @return the Levo CLI exit code; non-zero means the run failed (including the configured failure criteria). */
+    public static int runLevoTestPlan(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir, String target, String testPlan, @Nullable String appName, @Nullable String env, @Nullable String categories, @Nullable String dataSource, @Nullable String testUsers, @Nullable String environment, Boolean generateJUnitReports, String extraCLIArgs, @Nullable String organizationId, @Nullable String baseUrl) throws IOException, InterruptedException {
         runDockerPull(run, launcher, launchEnv);
         ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, buildEnv, workdir, baseUrl);
 
@@ -248,14 +239,9 @@ public class LevoDockerTool {
             argb.add("--export-junit-xml=/home/levo/reports/junit.xml");
         }
         if (environment != null) {
-            Path envPath = Paths.get(workdir, ENV_FILE_NAME);
-            if (Files.exists(envPath)) {
-                Files.delete(envPath);
-            }
-            try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(envPath.toString()), StandardCharsets.UTF_8))) {
-                writer.append(environment);
-                argb.add("--env-file", ENV_FILE_NAME);
-            }
+            // Written on the agent (the workspace is mounted into the container), not on the controller.
+            new FilePath(launcher.getChannel(), workdir).child(ENV_FILE_NAME).write(environment, StandardCharsets.UTF_8.name());
+            argb.add("--env-file", ENV_FILE_NAME);
         }
         if (extraCLIArgs != null && !extraCLIArgs.isEmpty()) {
             argb.addTokenized(extraCLIArgs);
@@ -263,14 +249,15 @@ public class LevoDockerTool {
         launcher.getListener().getLogger().println("Starting launch for: " + argb.toString());
         Launcher.ProcStarter procStarter = launcher.launch();
         try {
-            procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
+            return procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
         } finally {
             // Always clean up credentials after run
             afterRunCleanUp(run, launcher, launchEnv, workdir, baseUrl, launcher.getListener());
         }
     }
 
-    public static void runLevoRemoteTestRun(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir,
+    /** @return the Levo CLI exit code; non-zero means the run failed (including the configured failure criteria). */
+    public static int runLevoRemoteTestRun(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir,
                                              String appName, String environment, String categories, String httpMethods, String excludeMethods,
                                              String endpointPattern, String excludeEndpointPattern, String testUsers, String targetUrl,
                                              String dataSource, String runOn,
@@ -278,7 +265,27 @@ public class LevoDockerTool {
                                              Secret authorizationKey, String organizationId, @Nullable String baseUrl) throws IOException, InterruptedException {
         runDockerPull(run, launcher, launchEnv);
         ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, buildEnv, workdir, baseUrl);
+        addRemoteTestRunArgs(argb, appName, environment, categories, httpMethods, excludeMethods, endpointPattern,
+                excludeEndpointPattern, testUsers, targetUrl, dataSource, runOn, failSeverity, failScope, failThreshold,
+                authorizationKey, organizationId);
 
+        // toString() renders masked arguments (the authorization key) as ******
+        launcher.getListener().getLogger().println("Starting remote test run: " + argb.toString());
+        Launcher.ProcStarter procStarter = launcher.launch();
+        try {
+            return procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
+        } finally {
+            // Always clean up credentials after run
+            afterRunCleanUp(run, launcher, launchEnv, workdir, baseUrl, launcher.getListener());
+        }
+    }
+
+    static void addRemoteTestRunArgs(ArgumentListBuilder argb,
+                                     String appName, String environment, String categories, String httpMethods, String excludeMethods,
+                                     String endpointPattern, String excludeEndpointPattern, String testUsers, String targetUrl,
+                                     String dataSource, String runOn,
+                                     String failSeverity, String failScope, String failThreshold,
+                                     Secret authorizationKey, String organizationId) {
         argb.add("remote-test-run");
         
         // Required parameters
@@ -345,21 +352,13 @@ public class LevoDockerTool {
             argb.add("--fail-threshold", failThreshold);
         }
         
-        // Authentication (required)
-        argb.add("--key", authorizationKey.getPlainText());
+        // Authentication (required). The key is masked so it never reaches the build log.
+        argb.add("--key");
+        argb.addMasked(authorizationKey);
         argb.add("--organization", organizationId);
         
         // Verbosity
         argb.add("--verbosity", "INFO");
-
-        launcher.getListener().getLogger().println("Starting remote test run: " + argb.toString());
-        Launcher.ProcStarter procStarter = launcher.launch();
-        try {
-            procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
-        } finally {
-            // Always clean up credentials after run
-            afterRunCleanUp(run, launcher, launchEnv, workdir, baseUrl, launcher.getListener());
-        }
     }
 
     /**
@@ -399,10 +398,10 @@ public class LevoDockerTool {
     }
 
     private static void afterRunCleanUp(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, String workdir, @Nullable String baseUrl, TaskListener listener) throws IOException, InterruptedException {
-        // Clean up environment file
-        Path envPath = Paths.get(workdir, ENV_FILE_NAME);
-        if (Files.exists(envPath)) {
-            Files.delete(envPath);
+        // Clean up environment file (on the agent)
+        FilePath envFile = new FilePath(launcher.getChannel(), workdir).child(ENV_FILE_NAME);
+        if (envFile.exists()) {
+            envFile.delete();
         }
         
         // Clean up credentials using levo logout command

@@ -41,6 +41,7 @@ import com.cloudbees.plugins.credentials.common.StandardListBoxModel;
 import com.google.common.collect.Lists;
 
 import edu.umd.cs.findbugs.annotations.NonNull;
+import hudson.AbortException;
 import hudson.EnvVars;
 import hudson.Extension;
 import hudson.FilePath;
@@ -784,10 +785,11 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
         
         // Determine execution mode - default to appName
         String mode = executionMode != null && !executionMode.isEmpty() ? executionMode : "appName";
+        int exitCode;
         
         if ("remoteTestRun".equals(mode)) {
             // Mode 3: Remote Test Run - uses levo remote-test-run command
-            LevoDockerTool.runLevoRemoteTestRun(
+            exitCode = LevoDockerTool.runLevoRemoteTestRun(
                 run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace),
                 getAppName(), getEnvironment(), getCategories(), httpMethods, excludeMethods,
                 endpointPattern, excludeEndpointPattern, testUsers, targetUrl,
@@ -803,14 +805,20 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
             if (target == null || target.trim().isEmpty()) {
                 throw new IllegalArgumentException("Target URL is required when using Application Name mode");
             }
-            LevoDockerTool.runLevoTestPlan(run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace), 
+            exitCode = LevoDockerTool.runLevoTestPlan(run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace), 
                 target, null, getAppName(), getEnvironment(), getCategories(), this.appNameDataSource, null, environmentFileContent, 
                 getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
         } else {
             // Mode 1: Test Plan LRN - uses levo test --test-plan command
-            LevoDockerTool.runLevoTestPlan(run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace), 
+            exitCode = LevoDockerTool.runLevoTestPlan(run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace), 
                 getTarget(), testPlan, null, null, null, null, null, environmentFileContent, 
                 getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
+        }
+        if (exitCode != 0) {
+            // Previously the exit code was ignored, so failing tests never failed the build.
+            throw new AbortException("Levo CLI exited with code " + exitCode
+                    + " (test failures at or above the configured severity, or a run error) - see the log above. "
+                    + "In Remote Test Run mode, set 'Fail severity' to none to only fail on run errors.");
         }
     }
 
