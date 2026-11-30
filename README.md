@@ -108,6 +108,59 @@ If you are using an [environment file](https://docs.levo.ai/test-your-app/test-a
 
 #### You're ready to go!
 
+## Levo DAST Scan (web application scanning)
+
+The **Levo DAST Scan** build step (`levoDastScan` in Pipeline) scans a web application with the Levo DAST engine,
+sends the findings to your Levo workspace and passes or fails the build on a severity threshold.
+
+Two execution modes:
+
+| Mode | Where the scan runs | Agent needs |
+|---|---|---|
+| **Run on this agent** (default) | `levoai/levoai-shadownet` in Docker on the build agent | Linux or macOS, Docker 20.10+, ~4 GB free RAM, ~3 GB disk; network access to the target, the Levo API and the Levo satellite of your region |
+| **Run on Levo** | Levo Cloud or your on-prem DAST runner (`levo remote-dast-scan`) | Docker (the small `levoai/levo` image) and access to the Levo API |
+
+Required: a **Levo CLI Credentials** credential, a target URL and the Levo **environment** (its name, for example
+`staging`, or its ID). Without an environment, findings are not sent to Levo.
+
+```groovy
+node {
+  try {
+    levoDastScan(
+      levoCredentialsId: 'levo-cli',
+      targetUrl: 'https://staging.example.com',
+      environment: 'staging',                      // name or ID
+      configFile: '.levo/levo-dast.yml',          // optional
+      authStrategy: 'form',                        // none | form | token | ai
+      loginUrl: 'https://staging.example.com/login',
+      targetCredentialsId: 'staging-login',        // Username with password
+      failSeverity: 'high',                        // none | low | medium | high | critical
+      failResult: 'UNSTABLE')                      // FAILURE | UNSTABLE
+  } finally {
+    junit allowEmptyResults: true, testResults: 'levo-dast-reports/junit.xml'
+    archiveArtifacts artifacts: 'levo-dast-reports/**', allowEmptyArchive: true
+  }
+}
+```
+
+Run on Levo, on an on-prem DAST runner group (`runnerGroup` is only used with `runOn: 'on-prem'`):
+
+```groovy
+levoDastScan(levoCredentialsId: 'levo-cli', environment: 'staging', executionMode: 'levo',
+             targetUrl: 'https://staging.example.com', configFile: '.levo/levo-dast.yml',
+             runOn: 'on-prem', runnerGroup: 'dc-1', failSeverity: 'critical')
+```
+
+Behaviour:
+
+* The step writes `levo-dast-reports/scan-report.json` and `levo-dast-reports/junit.xml` (one test case per finding;
+  findings at or above the threshold fail) and prints a summary with a link to the scan in Levo.
+* No report (the scan did not run or crashed) fails the build. A partial report (for example after a timeout) is still evaluated.
+* Secrets (Levo key, target password/token, LLM key) are passed to the containers as environment variables and never
+  appear in the build log or on a command line.
+* Aborting the build stops the scanner container; in *Run on Levo* mode the scan is cancelled in Levo.
+* Windows agents are not supported.
+
 ## Behaviour of the Levo Test Plan step
 
 * The step fails the build when the Levo CLI exits non-zero (for example when tests fail the configured severity

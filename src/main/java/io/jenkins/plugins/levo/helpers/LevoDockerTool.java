@@ -62,19 +62,27 @@ public class LevoDockerTool {
                 .joinWithTimeout(timeout, TimeUnit.SECONDS, launcher.getListener());
         return baos.toString(StandardCharsets.UTF_8.name()).trim();
     }
-    private static String getUserId(Launcher launcher, EnvVars launchEnv) throws IOException, InterruptedException {
+    static String getUserId(Launcher launcher, EnvVars launchEnv) throws IOException, InterruptedException {
         ArgumentListBuilder argb = new ArgumentListBuilder();
         argb.add("id", "-u");
         return runAndParseOutput(launcher, launchEnv, argb);
     }
 
-    private static String getUserGroupId(Launcher launcher, EnvVars launchEnv) throws IOException, InterruptedException {
+    static String getUserGroupId(Launcher launcher, EnvVars launchEnv) throws IOException, InterruptedException {
         ArgumentListBuilder argb = new ArgumentListBuilder();
         argb.add("id", "-g");
         return runAndParseOutput(launcher, launchEnv, argb);
     }
 
     private static ArgumentListBuilder buildLevoCommand(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir, @Nullable String baseUrl) throws IOException, InterruptedException {
+        return buildLevoCommand(run, launcher, launchEnv, buildEnv, workdir, baseUrl, null, null, null);
+    }
+
+    /**
+     * @param passEnvNames names of variables forwarded to the container with {@code -e NAME} (no value on the
+     *                     command line); their values must be present in the env given to the launcher.
+     */
+    static ArgumentListBuilder buildLevoCommand(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir, @Nullable String baseUrl, @Nullable String containerName, @Nullable Iterable<String> passEnvNames, @Nullable String dockerToolName) throws IOException, InterruptedException {
         Node currentNode = Optional.of(run)
                 .map(Run::getExecutor)
                 .map(Executor::getOwner)
@@ -84,8 +92,10 @@ public class LevoDockerTool {
             throw new IllegalStateException("Run has no executor");
         }
         ArgumentListBuilder argb = new ArgumentListBuilder();
-        // --rm: one-off CLI containers would otherwise pile up on the agent.
-        argb.add(DockerTool.getExecutable(null, currentNode, launcher.getListener(), launchEnv), "run", "--rm");
+        argb.add(DockerTool.getExecutable(dockerToolName, currentNode, launcher.getListener(), launchEnv), "run", "--rm");
+        if (containerName != null) {
+            argb.add("--name", containerName);
+        }
 
         // Create the mounted folders on the agent that runs Docker, not on the controller.
         FilePath workspace = new FilePath(launcher.getChannel(), workdir);
@@ -118,6 +128,11 @@ public class LevoDockerTool {
         // Set API base URL from credentials (defaults to production if not provided)
         String apiBaseUrl = (baseUrl != null && !baseUrl.trim().isEmpty()) ? baseUrl : "https://api.levo.ai";
         argb.add("-e", "LEVO_BASE_URL=" + apiBaseUrl);
+        if (passEnvNames != null) {
+            for (String name : passEnvNames) {
+                argb.add("-e", name);
+            }
+        }
 
         argb.add("levoai/levo:stable");
 
@@ -125,6 +140,10 @@ public class LevoDockerTool {
     }
 
     private static void runDockerPull(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv) throws IOException, InterruptedException {
+        runDockerPull(run, launcher, launchEnv, null);
+    }
+
+    private static void runDockerPull(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable String dockerToolName) throws IOException, InterruptedException {
         Node currentNode = Optional.of(run)
                 .map(Run::getExecutor)
                 .map(Executor::getOwner)
@@ -134,7 +153,7 @@ public class LevoDockerTool {
             throw new IllegalStateException("Run has no executor");
         }
         ArgumentListBuilder argb = new ArgumentListBuilder();
-        argb.add(DockerTool.getExecutable(null, currentNode, launcher.getListener(), launchEnv), "pull");
+        argb.add(DockerTool.getExecutable(dockerToolName, currentNode, launcher.getListener(), launchEnv), "pull");
         argb.add("levoai/levo:stable");
         runAndParseOutput(launcher, launchEnv, argb, PULL_TIMEOUT);
     }
@@ -359,6 +378,136 @@ public class LevoDockerTool {
         
         // Verbosity
         argb.add("--verbosity", "INFO");
+    }
+
+    /** File the Levo CLI writes in Levo-hosted DAST mode, inside the mounted {@link #LEVO_REPORTS_FOLDER_NAME}. */
+    public static final String REMOTE_DAST_REPORT_FILE = "levo-dast-report.json";
+    /** Levo CLI exit codes of {@code levo remote-dast-scan}. */
+    public static final int REMOTE_DAST_EXIT_GATE = 1;
+    public static final int REMOTE_DAST_EXIT_SCAN_FAILED = 2;
+    public static final int REMOTE_DAST_EXIT_USAGE = 3;
+    /** Extra wait on top of the CLI's own --timeout. */
+    static final int REMOTE_DAST_WAIT_GRACE_S = 300;
+
+    /** Options for {@code levo remote-dast-scan}, already validated and env-expanded. */
+    public static final class RemoteDastOptions {
+        public String env;
+        public String targetUrl;
+        public String authStrategy;
+        public String loginUrl;
+        public String scanDepth;
+        /** The scan's own time budget (passed as --scan-timeout); 0 leaves the platform default. */
+        public int scanTimeoutSeconds;
+        /** Container path of the YAML config, or null. */
+        public String configPath;
+        public String scanName;
+        public String runOn;
+        public String runnerGroup;
+        public int timeoutSeconds;
+        public int queueTimeoutSeconds;
+    }
+
+    /** The authorization key is not an argument: it is passed as LEVOAI_AUTH_KEY so it never appears in {@code ps}. */
+    static void addRemoteDastArgs(ArgumentListBuilder argb, RemoteDastOptions o, String organizationId) {
+        argb.add("remote-dast-scan");
+        argb.add("--env", o.env);
+        argb.add("--target-url", o.targetUrl);
+        if (o.configPath != null) {
+            argb.add("--config", o.configPath);
+        }
+        if (o.authStrategy != null && !o.authStrategy.trim().isEmpty()) {
+            argb.add("--auth-strategy", o.authStrategy.trim());
+        }
+        if (o.loginUrl != null && !o.loginUrl.trim().isEmpty()) {
+            argb.add("--login-url", o.loginUrl.trim());
+        }
+        if (o.scanDepth != null && !o.scanDepth.trim().isEmpty()) {
+            argb.add("--scan-depth", o.scanDepth.trim());
+        }
+        if (o.scanTimeoutSeconds > 0) {
+            argb.add("--scan-timeout", String.valueOf(o.scanTimeoutSeconds));
+        }
+        if (o.scanName != null && !o.scanName.trim().isEmpty()) {
+            argb.add("--scan-name", o.scanName);
+        }
+        argb.add("--run-on", "on-prem".equals(o.runOn) ? "on-prem" : "cloud");
+        if (o.runnerGroup != null && !o.runnerGroup.trim().isEmpty()) {
+            argb.add("--runner-group", o.runnerGroup.trim());
+        }
+        argb.add("--timeout", String.valueOf(o.timeoutSeconds));
+        argb.add("--queue-timeout", String.valueOf(o.queueTimeoutSeconds));
+        // The plugin applies the severity threshold itself (same code as agent mode).
+        argb.add("--fail-severity", "none");
+        argb.add("--output-file", "/home/levo/reports/" + REMOTE_DAST_REPORT_FILE);
+        argb.add("--organization", organizationId);
+        argb.add("--verbosity", "INFO");
+    }
+
+    /**
+     * Runs {@code levo remote-dast-scan}: the scan executes on Levo Cloud or an on-prem DAST runner and this waits.
+     * Aborting the build stops the container; the CLI cancels the scan in Levo on SIGTERM.
+     *
+     * @param secrets target-app secrets for the CLI (LEVOAI_PASSWORD, LEVOAI_TOKEN, LEVOAI_LLM_API_KEY); forwarded by
+     *                name only, never on the command line
+     * @return the CLI exit code, or {@link Integer#MIN_VALUE} when the wait timed out
+     */
+    public static int runLevoRemoteDastScan(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, String workdir,
+                                            RemoteDastOptions options, Map<String, String> secrets,
+                                            Secret authorizationKey, String organizationId, @Nullable String baseUrl,
+                                            String containerName, @Nullable String dockerToolName) throws IOException, InterruptedException {
+        runDockerPull(run, launcher, launchEnv, dockerToolName);
+        EnvVars procEnv = new EnvVars(launchEnv);
+        java.util.List<String> names = new java.util.ArrayList<>();
+        Map<String, String> allSecrets = new java.util.LinkedHashMap<>(secrets);
+        allSecrets.put("LEVOAI_AUTH_KEY", authorizationKey.getPlainText());
+        for (Map.Entry<String, String> e : allSecrets.entrySet()) {
+            procEnv.remove(e.getKey());
+            if (e.getValue() != null && !e.getValue().isEmpty()) {
+                procEnv.put(e.getKey(), e.getValue());
+                names.add(e.getKey());
+            }
+        }
+        FilePath report = new FilePath(launcher.getChannel(), workdir).child(LEVO_REPORTS_FOLDER_NAME).child(REMOTE_DAST_REPORT_FILE);
+        if (report.exists()) {
+            report.delete();
+        }
+        ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, null, workdir, baseUrl, containerName, names, dockerToolName);
+        addRemoteDastArgs(argb, options, organizationId);
+        launcher.getListener().getLogger().println("Starting Levo-hosted DAST scan: " + argb.toString());
+        long timeout = (long) options.timeoutSeconds + options.queueTimeoutSeconds + REMOTE_DAST_WAIT_GRACE_S;
+        long start = System.nanoTime();
+        try {
+            int code = launcher.launch().cmds(argb).envs(procEnv).stdout(launcher.getListener()).quiet(false).start()
+                    .joinWithTimeout(timeout, TimeUnit.SECONDS, launcher.getListener());
+            if (TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start) >= timeout) {
+                return Integer.MIN_VALUE;
+            }
+            return code;
+        } finally {
+            // On abort/timeout this sends SIGTERM so the CLI cancels the scan in Levo; a no-op if it already exited.
+            stopContainerQuietly(run, launcher, launchEnv, containerName, dockerToolName);
+            // The CLI cached Levo tokens in the mounted config folder; deleting it is the logout.
+            try {
+                new FilePath(launcher.getChannel(), workdir).child(LEVO_CONFIG_FOLDER_NAME).deleteContents();
+            } catch (IOException e) {
+                launcher.getListener().getLogger().println("Note: could not clear " + LEVO_CONFIG_FOLDER_NAME + ": " + e.getMessage());
+            }
+        }
+    }
+
+    private static void stopContainerQuietly(Run run, Launcher launcher, EnvVars env, String containerName, @Nullable String dockerToolName) {
+        try {
+            Node node = Optional.ofNullable(run.getExecutor()).map(Executor::getOwner).map(Computer::getNode).orElse(null);
+            String docker = DockerTool.getExecutable(dockerToolName, node, launcher.getListener(), env);
+            launcher.launch().cmds(new ArgumentListBuilder(docker, "stop", "-t", "60", containerName)).envs(env)
+                    .stdout(new ByteArrayOutputStream()).quiet(true).start()
+                    .joinWithTimeout(90, TimeUnit.SECONDS, launcher.getListener());
+        } catch (IOException | InterruptedException | RuntimeException e) {
+            launcher.getListener().getLogger().println("Note: could not stop " + containerName + ": " + e.getMessage());
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /**

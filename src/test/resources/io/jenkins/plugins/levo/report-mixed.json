@@ -1,0 +1,77 @@
+{
+ "scan_id": "7f1c2a9e-0000-4000-8000-000000000001",
+ "target_url": "https://t.example.com",
+ "status": "completed",
+ "findings_count": 4,
+ "findings": {
+  "total": 4,
+  "by_source": {
+   "passive": 2,
+   "active": 2,
+   "ai": 0
+  },
+  "by_severity": {
+   "critical": 1,
+   "high": 2,
+   "medium": 0,
+   "low": 0,
+   "info": 1
+  },
+  "by_category": {}
+ },
+ "findings_details": [
+  {
+   "id": "f1",
+   "rule_id": "sqli",
+   "name": "SQL Injection",
+   "description": "Boolean-based blind SQLi",
+   "severity": "critical",
+   "category": "injection",
+   "cwe_id": "CWE-89",
+   "cve_ids": [],
+   "url": "https://t.example.com/search",
+   "method": "GET",
+   "parameter": "q",
+   "evidence": "payload ]]> end \u0001",
+   "remediation": "Use parameterised queries",
+   "references": [
+    "https://owasp.org"
+   ]
+  },
+  {
+   "id": "f2",
+   "name": "Reflected XSS",
+   "description": "x",
+   "severity": "high",
+   "category": "xss",
+   "cwe_id": "CWE-79",
+   "url": "https://t.example.com/a",
+   "method": "GET",
+   "parameter": "name",
+   "evidence": "<script>",
+   "remediation": "Encode output"
+  },
+  {
+   "id": "f3",
+   "name": "Missing CSP <header>",
+   "description": "y & z",
+   "severity": "high",
+   "category": "headers",
+   "cwe_id": null,
+   "url": "https://t.example.com/",
+   "method": "GET",
+   "parameter": null,
+   "evidence": "",
+   "remediation": ""
+  },
+  {
+   "id": "f4",
+   "name": "Server banner",
+   "description": "nginx",
+   "severity": "info",
+   "category": "disclosure",
+   "url": "https://t.example.com/",
+   "method": "GET"
+  }
+ ]
+}

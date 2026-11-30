@@ -1,0 +1,345 @@
+/*
+ * Copyright 2026 Levo Inc
+ *
+ *    Licensed under the Apache License, Version 2.0 (the "License");
+ *    you may not use this file except in compliance with the License.
+ *    You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *    Unless required by applicable law or agreed to in writing, software
+ *    distributed under the License is distributed on an "AS IS" BASIS,
+ *    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *    See the License for the specific language governing permissions and
+ *    limitations under the License.
+ */
+
+package io.jenkins.plugins.levo.helpers;
+
+import java.io.IOException;
+import java.io.PrintStream;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+
+import org.jenkinsci.plugins.docker.commons.tools.DockerTool;
+
+import edu.umd.cs.findbugs.annotations.CheckForNull;
+import edu.umd.cs.findbugs.annotations.NonNull;
+import hudson.AbortException;
+import hudson.EnvVars;
+import hudson.FilePath;
+import hudson.Launcher;
+import hudson.model.Computer;
+import hudson.model.Executor;
+import hudson.model.Node;
+import hudson.model.Run;
+import hudson.model.TaskListener;
+import hudson.slaves.WorkspaceList;
+import hudson.util.ArgumentListBuilder;
+
+/**
+ * Runs the Levo DAST scanner ({@code levoai/levoai-shadownet}) in Docker on the build agent.
+ *
+ * <p>Secrets never appear on a command line: they are put in the docker client's environment and forwarded with
+ * {@code -e NAME} (no value), so they show up neither in the build log nor in {@code ps} on the agent.
+ */
+public final class ShadownetDockerTool {
+    public static final String IMAGE = "levoai/levoai-shadownet";
+    public static final String DEFAULT_TAG = "stable";
+    public static final String REPORTS_DIR = "levo-dast-reports";
+    public static final String REPORT_FILE = "scan-report.json";
+    public static final String JUNIT_FILE = "junit.xml";
+    static final String CONTAINER_HOME = "/tmp/levo-home";
+    static final String CONTAINER_REPORTS = "/app/reports";
+    static final String CONTAINER_CONFIG = "/app/levo-dast.yml";
+    static final int PULL_TIMEOUT_S = 900;
+    static final int LOGIN_TIMEOUT_S = 180;
+    static final int STOP_GRACE_S = 20;
+    /** Extra time on top of the scan's own --timeout (whole-scan budget) for login, upload and the stop grace. */
+    public static final int SCAN_WAIT_GRACE_S = 600;
+
+    /** Environment variable names the scanner reads; only these are ever forwarded into the container. */
+    public static final List<String> FORWARDED_ENV = List.of(
+            "LEVOAI_AUTH_KEY", "LEVOAI_ORG_ID", "LEVOAI_BASE_URL", "LEVOAI_SATELLITE_URL", "LEVOAI_ENV_ID",
+            "LEVOAI_USERNAME", "LEVOAI_PASSWORD", "LEVOAI_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY");
+
+    private ShadownetDockerTool() {
+    }
+
+    /** Per-build folders on the agent. */
+    public static final class Dirs {
+        public final FilePath home;
+        public final FilePath reports;
+
+        Dirs(FilePath home, FilePath reports) {
+            this.home = home;
+            this.reports = reports;
+        }
+    }
+
+    /** Options of one scan, already validated and env-expanded. */
+    public static final class ScanOptions {
+        public String targetUrl;
+        public String scanName;
+        public String scanDepth;
+        public int timeoutSeconds;
+        public String authStrategy;
+        public String loginUrl;
+        public String llmProvider;
+        public boolean hasConfigFile;
+        public String extraArgs;
+    }
+
+    @NonNull
+    public static Dirs prepareDirs(@NonNull FilePath workspace, @NonNull Run<?, ?> run) throws IOException, InterruptedException {
+        FilePath tmp = WorkspaceList.tempDir(workspace);
+        if (tmp == null) {
+            throw new AbortException("Cannot create a temporary folder next to the workspace " + workspace.getRemote());
+        }
+        FilePath home = tmp.child("levo-dast-" + run.getNumber());
+        home.deleteRecursive();
+        home.child(".config").child("configstore").mkdirs();
+        home.child(".shadownet").mkdirs();
+        FilePath reports = workspace.child(REPORTS_DIR);
+        // Never evaluate a report left over from a previous build.
+        if (reports.exists()) {
+            reports.deleteContents();
+        }
+        reports.mkdirs();
+        return new Dirs(home, reports);
+    }
+
+    /** Container name: unique per build, valid for Docker, at most 63 chars. */
+    @NonNull
+    public static String containerName(@NonNull Run<?, ?> run, @NonNull String purpose) {
+        String job = run.getParent().getFullName().replaceAll("[^a-zA-Z0-9_.-]", "-");
+        String suffix = "-" + purpose + "-" + run.getNumber();
+        String base = "levo-dast-" + job;
+        int max = 63 - suffix.length();
+        if (base.length() > max) {
+            base = base.substring(0, max);
+        }
+        return (base + suffix).replaceAll("-{2,}", "-");
+    }
+
+    @NonNull
+    public static String image(@CheckForNull String tag) {
+        return IMAGE + ":" + (LevoUrls.isBlank(tag) ? DEFAULT_TAG : tag.trim());
+    }
+
+    /** {@code docker run} prefix shared by login and scan. */
+    @NonNull
+    public static ArgumentListBuilder dockerRun(@NonNull String docker, @NonNull String homePath, @NonNull String reportsPath,
+                                         @CheckForNull String uidGid, @NonNull String containerName,
+                                         @CheckForNull String configFilePath, @NonNull Iterable<String> envNames) {
+        ArgumentListBuilder a = new ArgumentListBuilder(docker, "run", "--rm", "--name", containerName);
+        if (uidGid != null) {
+            a.add("--user", uidGid);
+        }
+        // Chromium needs more than Docker's 64 MB default /dev/shm.
+        a.add("--shm-size=2g");
+        a.add("-e", "HOME=" + CONTAINER_HOME);
+        a.add("-v", homePath + ":" + CONTAINER_HOME + ":rw");
+        a.add("-v", reportsPath + ":" + CONTAINER_REPORTS + ":rw");
+        if (configFilePath != null) {
+            a.add("-v", configFilePath + ":" + CONTAINER_CONFIG + ":ro");
+        }
+        a.add("-e", "PYTHONUNBUFFERED=1");
+        for (String name : envNames) {
+            a.add("-e", name);
+        }
+        return a;
+    }
+
+    /** Arguments after the image for {@code shadownet login}. */
+    public static void addLoginArgs(@NonNull ArgumentListBuilder a, @CheckForNull String envId, @CheckForNull String envName) {
+        a.add("login");
+        if (!LevoUrls.isBlank(envId)) {
+            a.add("--env-id", envId.trim());
+        } else if (!LevoUrls.isBlank(envName)) {
+            a.add("--env-name", envName.trim());
+        }
+    }
+
+    /**
+     * Arguments after the image for {@code shadownet scan}. Deliberately no {@code --fail-on} (its exit code 1 is
+     * indistinguishable from a crash; the plugin decides from the report) and no {@code --send-issues} (findings
+     * are uploaded automatically once login resolved an environment).
+     */
+    public static void addScanArgs(@NonNull ArgumentListBuilder a, @NonNull ScanOptions o) {
+        a.add("scan", o.targetUrl);
+        if (o.hasConfigFile) {
+            a.add("--config", CONTAINER_CONFIG);
+        }
+        a.add("--non-interactive");
+        a.add("--output", "json");
+        a.add("--output-file", CONTAINER_REPORTS + "/" + REPORT_FILE);
+        a.add("--scan-depth", LevoUrls.isBlank(o.scanDepth) ? "smart" : o.scanDepth);
+        if (o.timeoutSeconds > 0) {
+            a.add("--timeout", String.valueOf(o.timeoutSeconds));
+        }
+        if (!LevoUrls.isBlank(o.scanName)) {
+            a.add("--name", o.scanName);
+        }
+        if (!LevoUrls.isBlank(o.authStrategy) && !"none".equals(o.authStrategy)) {
+            a.add("--auth", o.authStrategy);
+        }
+        if (!LevoUrls.isBlank(o.loginUrl)) {
+            a.add("--login-url", o.loginUrl);
+        }
+        if (!LevoUrls.isBlank(o.llmProvider)) {
+            a.add("--llm-provider", o.llmProvider);
+        }
+        if (!LevoUrls.isBlank(o.extraArgs)) {
+            a.addTokenized(o.extraArgs);
+        }
+    }
+
+    /** Names of the given variables that have a non-empty value, in forwarding order. */
+    @NonNull
+    public static List<String> presentNames(@NonNull Map<String, String> secrets) {
+        List<String> names = new ArrayList<>();
+        for (String name : FORWARDED_ENV) {
+            String v = secrets.get(name);
+            if (v != null && !v.isEmpty()) {
+                names.add(name);
+            }
+        }
+        return names;
+    }
+
+    /** {@link #dockerRun} for a build: docker executable from the context, folders from {@code dirs}. */
+    @NonNull
+    public static ArgumentListBuilder dockerRun(@NonNull Context c, @NonNull Dirs dirs, @CheckForNull String uidGid,
+                                                @NonNull String containerName, @CheckForNull String configFilePath,
+                                                @NonNull Iterable<String> envNames) {
+        return dockerRun(c.docker, dirs.home.getRemote(), dirs.reports.getRemote(), uidGid, containerName,
+                configFilePath, envNames);
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Execution
+
+    /** Context for running docker on the build's agent. */
+    public static final class Context {
+        final Run<?, ?> run;
+        final Launcher launcher;
+        final TaskListener listener;
+        final EnvVars procEnv;
+        final String docker;
+
+        public Context(@NonNull Run<?, ?> run, @NonNull Launcher launcher, @NonNull TaskListener listener,
+                       @NonNull EnvVars buildEnv, @NonNull Map<String, String> secrets,
+                       @CheckForNull String dockerToolName) throws IOException, InterruptedException {
+            this.run = run;
+            this.launcher = launcher;
+            this.listener = listener;
+            this.procEnv = new EnvVars(buildEnv);
+            // Drop any same-named variables from the build environment, then add ours: only values the user
+            // configured on this step are forwarded.
+            for (String name : FORWARDED_ENV) {
+                this.procEnv.remove(name);
+            }
+            for (Map.Entry<String, String> e : secrets.entrySet()) {
+                if (e.getValue() != null && !e.getValue().isEmpty()) {
+                    this.procEnv.put(e.getKey(), e.getValue());
+                }
+            }
+            this.docker = dockerExecutable(run, launcher, buildEnv, dockerToolName);
+        }
+    }
+
+    private static String dockerExecutable(Run<?, ?> run, Launcher launcher, EnvVars env, @CheckForNull String toolName)
+            throws IOException, InterruptedException {
+        // In Pipeline the node is not reachable from the run; the tool then resolves without node-specific overrides.
+        Node node = Optional.ofNullable(run.getExecutor()).map(Executor::getOwner).map(Computer::getNode).orElse(null);
+        return DockerTool.getExecutable(toolName, node, launcher.getListener(), env);
+    }
+
+    /** uid:gid of the agent user on Linux (so files written into the workspace are owned by it), else null. */
+    @CheckForNull
+    public static String linuxUidGid(@NonNull Launcher launcher, @NonNull EnvVars env) throws IOException, InterruptedException {
+        String os = run(launcher, env, new ArgumentListBuilder("uname", "-s"));
+        if (os == null || !os.trim().toLowerCase(Locale.ROOT).startsWith("linux")) {
+            return null;
+        }
+        String uid = run(launcher, env, new ArgumentListBuilder("id", "-u"));
+        String gid = run(launcher, env, new ArgumentListBuilder("id", "-g"));
+        if (LevoUrls.isBlank(uid) || LevoUrls.isBlank(gid)) {
+            return null;
+        }
+        return uid.trim() + ":" + gid.trim();
+    }
+
+    @CheckForNull
+    private static String run(Launcher launcher, EnvVars env, ArgumentListBuilder cmd) throws IOException, InterruptedException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        int code = launcher.launch().cmds(cmd).envs(env).stdout(out).quiet(true).start()
+                .joinWithTimeout(60, TimeUnit.SECONDS, launcher.getListener());
+        return code == 0 ? out.toString(java.nio.charset.StandardCharsets.UTF_8.name()) : null;
+    }
+
+    public static void pull(@NonNull Context c, @NonNull String image) throws IOException, InterruptedException {
+        PrintStream log = c.listener.getLogger();
+        log.println("[Levo DAST] Pulling " + image + " (the first pull is ~3 GB) ...");
+        int code = c.launcher.launch().cmds(new ArgumentListBuilder(c.docker, "pull", image)).envs(c.procEnv)
+                .stdout(c.listener).quiet(true).start().joinWithTimeout(PULL_TIMEOUT_S, TimeUnit.SECONDS, c.listener);
+        if (code != 0) {
+            throw new AbortException("[Levo DAST] Could not pull " + image + " (exit " + code
+                    + "). Check that the agent can reach Docker Hub (or pre-pull/mirror the image).");
+        }
+    }
+
+    /**
+     * Runs a container to completion. Stops it when the build is aborted or the wait times out (killing the docker
+     * client alone would leave the scanner running against the target).
+     *
+     * @return exit code; {@link Integer#MIN_VALUE} when the wait timed out
+     */
+    public static int runContainer(@NonNull Context c, @NonNull ArgumentListBuilder args, @NonNull String containerName,
+                                   long timeoutSeconds) throws IOException, InterruptedException {
+        long start = System.nanoTime();
+        try {
+            int code = c.launcher.launch().cmds(args).envs(c.procEnv).stdout(c.listener).quiet(false).start()
+                    .joinWithTimeout(timeoutSeconds, TimeUnit.SECONDS, c.listener);
+            long elapsed = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start);
+            if (elapsed >= timeoutSeconds) {
+                c.listener.getLogger().println("[Levo DAST] Gave up waiting after " + elapsed + "s; stopping the scanner.");
+                return Integer.MIN_VALUE;
+            }
+            return code;
+        } catch (InterruptedException e) {
+            c.listener.getLogger().println("[Levo DAST] Build aborted; stopping container " + containerName);
+            stopQuietly(c, containerName);
+            throw e;
+        } finally {
+            stopQuietly(c, containerName);
+        }
+    }
+
+    /** {@code docker stop}; the container is started with --rm so it is removed afterwards. Never throws. */
+    static void stopQuietly(@NonNull Context c, @NonNull String containerName) {
+        try {
+            ArgumentListBuilder a = new ArgumentListBuilder(c.docker, "stop", "-t", String.valueOf(STOP_GRACE_S), containerName);
+            // Use a fresh launcher call; quiet because "No such container" is the normal case.
+            c.launcher.launch().cmds(a).envs(c.procEnv).stdout(new java.io.ByteArrayOutputStream()).quiet(true).start()
+                    .joinWithTimeout(STOP_GRACE_S + 30L, TimeUnit.SECONDS, c.listener);
+        } catch (IOException | InterruptedException | RuntimeException e) {
+            c.listener.getLogger().println("[Levo DAST] Note: could not stop " + containerName + ": " + e.getMessage());
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** Ordered map helper so callers can build the secrets map fluently. */
+    @NonNull
+    public static Map<String, String> secrets() {
+        return new LinkedHashMap<>();
+    }
+}
