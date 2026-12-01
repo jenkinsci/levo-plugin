@@ -41,6 +41,7 @@ import com.cloudbees.plugins.credentials.common.StandardListBoxModel;
 import com.google.common.collect.Lists;
 
 import edu.umd.cs.findbugs.annotations.NonNull;
+import hudson.AbortException;
 import hudson.EnvVars;
 import hudson.Extension;
 import hudson.FilePath;
@@ -102,6 +103,12 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
     private String failSeverity; // "none", "low", "medium", "high", "critical"
     private String failScope; // "none", "new", "any"
     private String failThreshold;
+
+    /**
+     * When true (the default, also for configurations saved before this option existed) a non-zero Levo CLI exit
+     * fails the build. When false it only marks the build UNSTABLE and the build continues.
+     */
+    private Boolean failBuildOnError;
 
     @DataBoundConstructor
     public TestPlanBuilder() {
@@ -737,6 +744,15 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
         return failThreshold;
     }
 
+    public boolean isFailBuildOnError() {
+        return failBuildOnError == null || failBuildOnError;
+    }
+
+    @DataBoundSetter
+    public void setFailBuildOnError(boolean failBuildOnError) {
+        this.failBuildOnError = failBuildOnError;
+    }
+
     @Override
     public void perform(@NonNull Run<?, ?> run, @NonNull FilePath workspace, @NonNull EnvVars env, @NonNull Launcher launcher, @NonNull TaskListener listener) throws InterruptedException, IOException {
         LevoCLICredentials credentials = CredentialsProvider.findCredentialById(
@@ -746,8 +762,7 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
                 Lists.newArrayList()
         );
         if (credentials == null) {
-            listener.error("Levo Credentials not found");
-            return;
+            throw new AbortException("Levo Credentials not found: " + levoCredentialsId);
         }
         String environmentFileContent = null;
         // Resolve secret environment ID from list
@@ -767,9 +782,7 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
                         Lists.newArrayList()
                 );
                 if (secretFileCredentials == null) {
-                    listener.error("Defined Secret Environment not found: " + resolvedSecretEnvironmentId);
-                    run.setResult(Result.FAILURE);
-                    return;
+                    throw new AbortException("Defined Secret Environment not found: " + resolvedSecretEnvironmentId);
                 } else {
                     try (BufferedReader reader = new BufferedReader(new InputStreamReader(secretFileCredentials.getContent(), StandardCharsets.UTF_8))){
                         environmentFileContent = reader.lines().collect(Collectors.joining("\n"));
@@ -779,39 +792,71 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
                 environmentFileContent = secretCredentials.getSecret().getPlainText();
             }
         }
-        // Login is required for authentication
-        LevoDockerTool.runLevoLogin(run, launcher, env, getPath(launcher, workspace), credentials.getAuthorizationKey(), credentials.getOrganizationId(), credentials.getBaseUrl());
-        
         // Determine execution mode - default to appName
         String mode = executionMode != null && !executionMode.isEmpty() ? executionMode : "appName";
-        
-        if ("remoteTestRun".equals(mode)) {
-            // Mode 3: Remote Test Run - uses levo remote-test-run command
-            LevoDockerTool.runLevoRemoteTestRun(
-                run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace),
-                getAppName(), getEnvironment(), getCategories(), httpMethods, excludeMethods,
-                endpointPattern, excludeEndpointPattern, testUsers, targetUrl,
-                this.dataSource, this.runOn,
-                failSeverity, failScope, failThreshold,
-                credentials.getAuthorizationKey(), credentials.getOrganizationId(), credentials.getBaseUrl()
-            );
-        } else if ("appName".equals(mode)) {
-            // Mode 2: Application Name (Local run) - uses levo test --app-name command
-            // Note: testUsers is not passed since levo test --app-name doesn't support it yet
-            // Validate that target URL is provided
+        // Validate before logging in, so a configuration error never leaves a stored login behind.
+        if ("appName".equals(mode)) {
             String target = getTarget();
             if (target == null || target.trim().isEmpty()) {
-                throw new IllegalArgumentException("Target URL is required when using Application Name mode");
+                throw new AbortException("Target URL is required when using Application Name mode");
             }
-            LevoDockerTool.runLevoTestPlan(run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace), 
-                target, null, getAppName(), getEnvironment(), getCategories(), this.appNameDataSource, null, environmentFileContent, 
-                getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
-        } else {
-            // Mode 1: Test Plan LRN - uses levo test --test-plan command
-            LevoDockerTool.runLevoTestPlan(run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace), 
-                getTarget(), testPlan, null, null, null, null, null, environmentFileContent, 
-                getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
         }
+
+        String workdir = getPath(launcher, workspace);
+        int exitCode;
+        // runLevoTestPlan / runLevoRemoteTestRun clean up in their own finally; until one of them starts, this does.
+        boolean runStarted = false;
+        try {
+            // Login is required for authentication
+            LevoDockerTool.runLevoLogin(run, launcher, env, workdir, credentials.getAuthorizationKey(), credentials.getOrganizationId(), credentials.getBaseUrl());
+            EnvVars buildEnv = run.getEnvironment(listener);
+
+            if ("remoteTestRun".equals(mode)) {
+                // Mode 3: Remote Test Run - uses levo remote-test-run command
+                runStarted = true;
+                exitCode = LevoDockerTool.runLevoRemoteTestRun(
+                    run, launcher, env, buildEnv, workdir,
+                    getAppName(), getEnvironment(), getCategories(), httpMethods, excludeMethods,
+                    endpointPattern, excludeEndpointPattern, testUsers, targetUrl,
+                    this.dataSource, this.runOn,
+                    failSeverity, failScope, failThreshold,
+                    credentials.getAuthorizationKey(), credentials.getOrganizationId(), credentials.getBaseUrl()
+                );
+            } else if ("appName".equals(mode)) {
+                // Mode 2: Application Name (Local run) - uses levo test --app-name command
+                // Note: testUsers is not passed since levo test --app-name doesn't support it yet
+                runStarted = true;
+                exitCode = LevoDockerTool.runLevoTestPlan(run, launcher, env, buildEnv, workdir,
+                    getTarget(), null, getAppName(), getEnvironment(), getCategories(), this.appNameDataSource, null, environmentFileContent,
+                    getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
+            } else {
+                // Mode 1: Test Plan LRN - uses levo test --test-plan command
+                runStarted = true;
+                exitCode = LevoDockerTool.runLevoTestPlan(run, launcher, env, buildEnv, workdir,
+                    getTarget(), testPlan, null, null, null, null, null, environmentFileContent,
+                    getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
+            }
+        } finally {
+            if (!runStarted) {
+                LevoDockerTool.afterRunCleanUp(run, launcher, env, workdir, credentials.getBaseUrl(), listener);
+            }
+        }
+        if (exitCode != 0) {
+            String message = "Levo CLI exited with code " + exitCode + " - see the log above. " + exitCodeHint(mode);
+            if (isFailBuildOnError()) {
+                throw new AbortException(message);
+            }
+            listener.error(message + " Marking the build UNSTABLE because 'Fail build on Levo CLI error' is off.");
+            run.setResult(Result.UNSTABLE);
+        }
+    }
+
+    static String exitCodeHint(String mode) {
+        if ("remoteTestRun".equals(mode)) {
+            return "This happens on a run error or when findings meet the configured failure criteria; "
+                    + "set 'Fail severity' to none to only fail on run errors.";
+        }
+        return "This happens on test failures or a run error.";
     }
 
     private String getPath(Launcher launcher, FilePath filePath) throws IOException, InterruptedException {
