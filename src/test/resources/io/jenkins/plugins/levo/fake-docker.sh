@@ -28,6 +28,11 @@ for ((i=0; i<${#args[@]}; i++)); do
 done
 cmd="${args[$((image_idx+1))]}"
 for name in "${forwarded[@]}"; do printf '%s=%s\n' "$name" "${!name}" >> "$HERE/env-$cmd.log"; done
+# A scanner that echoes the secrets it received (also as a last line without a newline).
+if [[ "$(get ECHO_SECRETS)" == 1 && "$cmd" != login ]]; then
+  echo "debug key=$LEVOAI_AUTH_KEY password=$LEVOAI_PASSWORD token=$LEVOAI_TOKEN"
+  printf 'tail password=%s' "$LEVOAI_PASSWORD"
+fi
 
 case "$cmd" in
   login)  echo "fake login"; exit "$(code LOGIN_EXIT)";;

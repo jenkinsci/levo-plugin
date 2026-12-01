@@ -161,6 +161,9 @@ Behaviour:
 * Both modes use the same `shadownet login`, the same Config file format and the same report. **Extra CLI arguments**
   apply to *Run on this agent* only.
 * Aborting the build stops the scanner container; in *Run on Levo* mode the scan is cancelled in Levo.
+* `imageTag` takes a tag (`1.4.164`) or a digest (`sha256:…`) to pin the scanner image.
+* The config file must be inside the workspace. The target login and token credentials must be in the global
+  credentials domain or in a domain that matches the target URL's host.
 * Windows agents are not supported.
 
 ## Behaviour of the Levo Test Plan step

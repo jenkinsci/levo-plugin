@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Collections;
+import java.util.List;
 
 import org.jenkinsci.plugins.docker.commons.tools.DockerTool;
 import org.jenkinsci.plugins.plaincredentials.impl.StringCredentialsImpl;
@@ -27,13 +28,20 @@ import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
 import com.cloudbees.plugins.credentials.CredentialsScope;
 import com.cloudbees.plugins.credentials.SystemCredentialsProvider;
+import com.cloudbees.plugins.credentials.domains.Domain;
+import com.cloudbees.plugins.credentials.domains.HostnameSpecification;
 import com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl;
 
 import hudson.FilePath;
 import hudson.Functions;
 import hudson.model.FreeStyleBuild;
 import hudson.model.FreeStyleProject;
+import hudson.model.Label;
 import hudson.model.Result;
+import hudson.slaves.DumbSlave;
+import hudson.tools.ToolLocationNodeProperty;
+import hudson.util.FormValidation;
+import hudson.util.ListBoxModel;
 import hudson.util.Secret;
 import io.jenkins.plugins.levo.credentials.LevoCLICredentialsImpl;
 import io.jenkins.plugins.levo.helpers.ShadownetDockerTool;
@@ -399,6 +407,159 @@ class DastScanBuilderTest {
                 "node { levoDastScan(levoCredentialsId: 'nope', targetUrl: 'https://a', environment: 'e') }", true));
         WorkflowRun run = j.buildAndAssertStatus(Result.FAILURE, p);
         j.assertLogContains("Levo credential 'nope' not found", run);
+    }
+
+    // ------------------------------------------------------------------------------------- review fixes
+
+    @Test
+    void configFileMustStayInsideTheWorkspace() throws Exception {
+        scenario("SCAN_REPORT=$HOME/report-clean.json");
+        Path outside = Files.writeString(tmp.resolve("outside.yml"), "target:\n  url: https://evil\n");
+        String[][] cases = {
+                {outside.toString(), "must be a path relative to the workspace"},
+                {"../outside.yml", "must not contain '..'"},
+                {".levo/a:b.yml", "must not contain ':'"},
+                {".levo/link.yml", "resolves outside the workspace"},
+        };
+        int i = 0;
+        for (String[] c : cases) {
+            DastScanBuilder b = agentStep();
+            b.setConfigFile(c[0]);
+            FreeStyleProject p = j.createFreeStyleProject("confine-" + i++);
+            p.getBuildersList().add(b);
+            FilePath ws = j.jenkins.getWorkspaceFor(p);
+            ws.child(".levo").mkdirs();
+            Files.createSymbolicLink(new File(ws.getRemote(), ".levo/link.yml").toPath(), outside);
+            FreeStyleBuild run = j.buildAndAssertStatus(Result.FAILURE, p);
+            j.assertLogContains(c[1], run);
+        }
+        assertEquals("", file("calls.log"), "nothing may run with a config file outside the workspace");
+        assertEquals(FormValidation.Kind.ERROR, j.jenkins.getDescriptorByType(DastScanBuilder.DescriptorImpl.class)
+                .doCheckConfigFile(null, "/etc/passwd").kind);
+        assertEquals(FormValidation.Kind.ERROR, j.jenkins.getDescriptorByType(DastScanBuilder.DescriptorImpl.class)
+                .doCheckConfigFile(null, "../x.yml").kind);
+    }
+
+    @Test
+    void secretsEchoedByTheContainerAreMasked() throws Exception {
+        scenario("SCAN_REPORT=$HOME/report-clean.json", "ECHO_SECRETS=1");
+        DastScanBuilder b = agentStep();
+        b.setAuthStrategy("form");
+        b.setTargetCredentialsId("app-login");
+        b.setTokenCredentialsId("app-token");
+        FreeStyleBuild run = j.buildAndAssertSuccess(project(b));
+        String log = JenkinsRule.getLog(run);
+        assertFalse(log.contains(LEVO_KEY), log);
+        assertFalse(log.contains(APP_PASSWORD), log);
+        assertFalse(log.contains("TOKEN-SECRET-789"), log);
+        j.assertLogContains("debug key=**** password=**** token=****", run);
+        j.assertLogContains("tail password=****", run);
+    }
+
+    @Test
+    void targetCredentialsMustMatchTheTargetHost() throws Exception {
+        scenario("SCAN_REPORT=$HOME/report-clean.json");
+        SystemCredentialsProvider creds = SystemCredentialsProvider.getInstance();
+        creds.getDomainCredentialsMap().put(
+                new Domain("other", "other hosts", List.of(new HostnameSpecification("other.example.com", null))),
+                List.of(new UsernamePasswordCredentialsImpl(CredentialsScope.GLOBAL, "other-login", "", "bob", "OTHER-PW")));
+        creds.getDomainCredentialsMap().put(
+                new Domain("target", "target", List.of(new HostnameSpecification("t.example.com", null))),
+                List.of(new UsernamePasswordCredentialsImpl(CredentialsScope.GLOBAL, "target-login", "", "carol", "TARGET-PW")));
+        creds.save();
+
+        DastScanBuilder wrong = agentStep();
+        wrong.setAuthStrategy("form");
+        wrong.setTargetCredentialsId("other-login");
+        FreeStyleBuild run = j.buildAndAssertStatus(Result.FAILURE, project(wrong));
+        j.assertLogContains("for target host t.example.com", run);
+        assertEquals("", file("calls.log"), "the scanner must not start");
+        assertFalse(JenkinsRule.getLog(run).contains("OTHER-PW"));
+
+        DastScanBuilder right = agentStep();
+        right.setAuthStrategy("form");
+        right.setTargetCredentialsId("target-login");
+        FreeStyleProject p2 = j.createFreeStyleProject("right host");
+        p2.getBuildersList().add(right);
+        j.buildAndAssertSuccess(p2);
+        assertTrue(file("env-scan.log").contains("LEVOAI_USERNAME=carol"), file("env-scan.log"));
+
+        // The picker offers only credentials valid for the target URL.
+        ListBoxModel items = j.jenkins.getDescriptorByType(DastScanBuilder.DescriptorImpl.class)
+                .doFillTargetCredentialsIdItems(p2, "", "https://t.example.com/app");
+        assertTrue(items.stream().anyMatch(o -> "target-login".equals(o.value)));
+        assertFalse(items.stream().anyMatch(o -> "other-login".equals(o.value)));
+        assertTrue(items.stream().anyMatch(o -> "app-login".equals(o.value)), "global domain matches every host");
+    }
+
+    @Test
+    void extraArgsCannotOverrideConfigOrOutput() throws Exception {
+        scenario("SCAN_REPORT=$HOME/report-clean.json");
+        DastScanBuilder b = agentStep();
+        b.setExtraArgs("--max-pages 5 --output-file /tmp/elsewhere.json");
+        FreeStyleBuild run = j.buildAndAssertStatus(Result.FAILURE, project(b));
+        j.assertLogContains("'--output-file' is set by the step", run);
+        assertEquals("", file("calls.log"));
+        DastScanBuilder.DescriptorImpl d = j.jenkins.getDescriptorByType(DastScanBuilder.DescriptorImpl.class);
+        assertEquals(FormValidation.Kind.ERROR, d.doCheckExtraArgs(null, "--config=/x.yml").kind);
+        assertEquals(FormValidation.Kind.ERROR, d.doCheckExtraArgs(null, "--output sarif").kind);
+        assertEquals(FormValidation.Kind.OK, d.doCheckExtraArgs(null, "--max-pages 5").kind);
+    }
+
+    @Test
+    void imageCanBePinnedByDigestAndBadTagsAreRejected() throws Exception {
+        scenario("SCAN_REPORT=$HOME/report-clean.json");
+        String digest = "sha256:" + "a".repeat(64);
+        DastScanBuilder b = agentStep();
+        b.setImageTag(digest);
+        j.buildAndAssertSuccess(project(b));
+        assertTrue(file("calls.log").contains("pull levoai/levoai-shadownet@" + digest), file("calls.log"));
+
+        DastScanBuilder bad = agentStep();
+        bad.setImageTag("stable; rm -rf /");
+        FreeStyleProject p2 = j.createFreeStyleProject("bad tag");
+        p2.getBuildersList().add(bad);
+        FreeStyleBuild run = j.buildAndAssertStatus(Result.FAILURE, p2);
+        j.assertLogContains("Invalid scanner image tag", run);
+    }
+
+    @Test
+    void nonPositiveTimeoutsFallBackToTheDefaults() throws Exception {
+        scenario("SCAN_REPORT=$HOME/report-clean.json", "REMOTE_REPORT=$HOME/report-clean.json");
+        DastScanBuilder agent = agentStep();
+        agent.setTimeoutSeconds(0);
+        j.buildAndAssertSuccess(project(agent));
+        assertTrue(file("calls.log").contains("--timeout 1800"), file("calls.log"));
+
+        DastScanBuilder levo = agentStep();
+        levo.setExecutionMode("levo");
+        levo.setTimeoutSeconds(-5);
+        levo.setQueueTimeoutSeconds(0);
+        FreeStyleProject p2 = j.createFreeStyleProject("levo timeouts");
+        p2.getBuildersList().add(levo);
+        j.buildAndAssertSuccess(p2);
+        String calls = file("calls.log");
+        assertTrue(calls.contains("--scan-timeout 1800 "), calls);
+        assertTrue(calls.contains("--run-on cloud --timeout 3600 --queue-timeout 900"), calls);
+    }
+
+    @Test
+    void dockerToolResolvesOnTheNodeThatRunsTheStep() throws Exception {
+        scenario("SCAN_REPORT=$HOME/report-clean.json");
+        // Globally the tool points nowhere; only the agent labelled "dast" has a location for it.
+        j.jenkins.getDescriptorByType(DockerTool.DescriptorImpl.class)
+                .setInstallations(new DockerTool("fake", tmp.resolve("missing").toString(), Collections.emptyList()));
+        DumbSlave agent = j.createOnlineSlave(Label.get("dast"));
+        agent.getNodeProperties().add(new ToolLocationNodeProperty(new ToolLocationNodeProperty.ToolLocation(
+                j.jenkins.getDescriptorByType(DockerTool.DescriptorImpl.class), "fake", fakeHome.toString())));
+        WorkflowJob p = j.createProject(WorkflowJob.class, "pipe-node");
+        p.setDefinition(new CpsFlowDefinition(
+                "node('dast') {\n"
+                        + "  levoDastScan(levoCredentialsId: 'levo', targetUrl: 'https://t.example.com', environment: 'staging',\n"
+                        + "               dockerToolName: 'fake')\n"
+                        + "}", true));
+        j.buildAndAssertSuccess(p);
+        assertTrue(file("calls.log").contains("pull levoai/levoai-shadownet:stable"), file("calls.log"));
     }
 
     @Test

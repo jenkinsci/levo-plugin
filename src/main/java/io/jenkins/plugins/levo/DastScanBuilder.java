@@ -16,10 +16,14 @@
 
 package io.jenkins.plugins.levo;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -35,6 +39,7 @@ import com.cloudbees.plugins.credentials.CredentialsMatchers;
 import com.cloudbees.plugins.credentials.CredentialsProvider;
 import com.cloudbees.plugins.credentials.common.StandardListBoxModel;
 import com.cloudbees.plugins.credentials.common.StandardUsernamePasswordCredentials;
+import com.cloudbees.plugins.credentials.domains.DomainRequirement;
 import com.cloudbees.plugins.credentials.domains.URIRequirementBuilder;
 
 import edu.umd.cs.findbugs.annotations.CheckForNull;
@@ -50,6 +55,7 @@ import hudson.model.Item;
 import hudson.model.Result;
 import hudson.model.Run;
 import hudson.model.TaskListener;
+import hudson.remoting.VirtualChannel;
 import hudson.security.ACL;
 import hudson.tasks.BuildStepDescriptor;
 import hudson.tasks.Builder;
@@ -60,6 +66,7 @@ import io.jenkins.plugins.levo.credentials.LevoCLICredentials;
 import io.jenkins.plugins.levo.helpers.DastReport;
 import io.jenkins.plugins.levo.helpers.LevoUrls;
 import io.jenkins.plugins.levo.helpers.ShadownetDockerTool;
+import jenkins.MasterToSlaveFileCallable;
 import jenkins.model.Jenkins;
 import jenkins.tasks.SimpleBuildStep;
 
@@ -335,6 +342,18 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
         this.dockerToolName = Util.fixEmptyAndTrim(dockerToolName);
     }
 
+    static final int DEFAULT_TIMEOUT_S = 1800;
+    static final int DEFAULT_QUEUE_TIMEOUT_S = 900;
+
+    /** Pipeline bypasses the form checks: a non-positive timeout means the default, not "wait forever". */
+    int effectiveTimeoutSeconds() {
+        return timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_TIMEOUT_S;
+    }
+
+    int effectiveQueueTimeoutSeconds() {
+        return queueTimeoutSeconds > 0 ? queueTimeoutSeconds : DEFAULT_QUEUE_TIMEOUT_S;
+    }
+
     /** Defaults for fields missing from configurations saved by an older plugin version. */
     protected Object readResolve() {
         if (executionMode == null) {
@@ -403,13 +422,39 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
             throw new AbortException("[Levo DAST] Target URL must start with http:// or https:// (got: "
                     + (expTarget == null ? "nothing" : expTarget) + ")");
         }
+        if (workspace.getRemote().contains(":")) {
+            throw new AbortException("[Levo DAST] The workspace path contains ':', which Docker cannot mount: "
+                    + workspace.getRemote());
+        }
         FilePath config = null;
         if (expConfig != null) {
-            config = workspace.child(expConfig);
-            if (!config.exists() || config.isDirectory()) {
+            String problem = configPathProblem(expConfig);
+            if (problem != null) {
+                throw new AbortException("[Levo DAST] Config file " + problem + " (got: " + expConfig + ")");
+            }
+            FilePath candidate = workspace.child(expConfig);
+            if (!candidate.exists() || candidate.isDirectory()) {
                 throw new AbortException("[Levo DAST] config file not found: " + expConfig
                         + " (relative to the workspace " + workspace.getRemote() + ")");
             }
+            // Mount the resolved file, and only if it is really inside the workspace (no symlink escape).
+            String real = candidate.act(new RealPathInside(workspace.getRemote()));
+            if (real == null) {
+                throw new AbortException("[Levo DAST] Config file " + expConfig + " resolves outside the workspace "
+                        + "(symbolic link?); it must be a file inside the workspace.");
+            }
+            if (real.contains(":")) {
+                throw new AbortException("[Levo DAST] Config file path contains ':', which Docker cannot mount: " + real);
+            }
+            config = new FilePath(workspace.getChannel(), real);
+        }
+        String extraArgsProblem = extraArgsProblem(extraArgs == null ? null : env.expand(extraArgs));
+        if (extraArgsProblem != null) {
+            throw new AbortException("[Levo DAST] Extra CLI arguments: " + extraArgsProblem);
+        }
+        if (!ShadownetDockerTool.isValidImageTag(imageTag)) {
+            throw new AbortException("[Levo DAST] Invalid scanner image tag '" + imageTag + "': use a tag such as "
+                    + "1.4.164 or a digest such as sha256:<64 hex characters>.");
         }
         if (DastReport.rank(failSeverity) < 0 && !DastReport.NONE.equals(failSeverity)) {
             throw new AbortException("[Levo DAST] Unknown fail severity '" + failSeverity
@@ -418,7 +463,7 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
 
         // 2. Secrets (forwarded by name only; never logged).
         Map<String, String> secrets = ShadownetDockerTool.secrets();
-        resolveTargetSecrets(run, secrets);
+        resolveTargetSecrets(run, secrets, expTarget);
 
         // 3. Run (both modes write the report to levo-dast-reports/scan-report.json).
         FilePath reportsDir = workspace.child(ShadownetDockerTool.REPORTS_DIR);
@@ -516,7 +561,7 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
         secrets.put("LEVOAI_SATELLITE_URL", LevoUrls.satelliteFor(apiUrl, satelliteUrl));
 
         ShadownetDockerTool.Dirs dirs = ShadownetDockerTool.prepareDirs(workspace, run);
-        ShadownetDockerTool.Context ctx = new ShadownetDockerTool.Context(run, launcher, listener, env, secrets, dockerToolName);
+        ShadownetDockerTool.Context ctx = new ShadownetDockerTool.Context(run, workspace, launcher, listener, env, secrets, dockerToolName);
         String image = ShadownetDockerTool.image(imageTag);
         try {
             ShadownetDockerTool.pull(ctx, image);
@@ -547,7 +592,7 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
             o.targetUrl = expTarget;
             o.scanName = expScanName;
             o.scanDepth = scanDepth;
-            o.timeoutSeconds = timeoutSeconds;
+            o.timeoutSeconds = effectiveTimeoutSeconds();
             o.authStrategy = authStrategy;
             o.loginUrl = expand(env, loginUrl);
             o.llmProvider = llmProvider;
@@ -558,8 +603,8 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
                     config == null ? null : config.getRemote(), names);
             scan.add(image);
             ShadownetDockerTool.addScanArgs(scan, o);
-            log.println("[Levo DAST] Scanning " + expTarget + " (depth " + scanDepth + ", timeout " + timeoutSeconds + "s)");
-            long wait = timeoutSeconds > 0 ? (long) timeoutSeconds + ShadownetDockerTool.SCAN_WAIT_GRACE_S : 86400L;
+            log.println("[Levo DAST] Scanning " + expTarget + " (depth " + scanDepth + ", timeout " + o.timeoutSeconds + "s)");
+            long wait = (long) o.timeoutSeconds + ShadownetDockerTool.SCAN_WAIT_GRACE_S;
             return ShadownetDockerTool.runContainer(ctx, scan, scanName, wait);
         } finally {
             // Holds the Levo access/refresh tokens; deleting it is the logout.
@@ -587,9 +632,10 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
         boolean onPrem = "on-prem".equals(runOn);
         o.runnerGroup = onPrem ? expand(env, runnerGroup) : null;
         // The scan gets the step's budget; remote-scan waits longer because analysis and upload follow the budget.
-        o.scanTimeoutSeconds = timeoutSeconds > 0 ? Math.max(timeoutSeconds, 60) : 0;
-        o.timeoutSeconds = (timeoutSeconds > 0 ? timeoutSeconds : 600) + 1800;
-        o.queueTimeoutSeconds = queueTimeoutSeconds > 0 ? queueTimeoutSeconds : 900;
+        int budget = effectiveTimeoutSeconds();
+        o.scanTimeoutSeconds = budget > 0 ? Math.max(budget, 60) : 0;
+        o.timeoutSeconds = (budget > 0 ? budget : 600) + 1800;
+        o.queueTimeoutSeconds = effectiveQueueTimeoutSeconds();
 
         String name = ShadownetDockerTool.containerName(run, "remote");
         ArgumentListBuilder remote = ShadownetDockerTool.dockerRun(ctx, dirs, uidGid, name,
@@ -603,28 +649,36 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
                 ShadownetDockerTool.REMOTE_STOP_GRACE_S);
     }
 
-    /** Target-application secrets from Jenkins credentials into scanner env vars. */
-    private void resolveTargetSecrets(Run<?, ?> run, Map<String, String> secrets) throws AbortException {
+    /**
+     * Target-application secrets from Jenkins credentials into scanner env vars. The target login and token
+     * credentials must be valid for the target URL's host: a credential stored in a credentials domain for other
+     * hosts is rejected (credentials in the global domain match every host).
+     */
+    private void resolveTargetSecrets(Run<?, ?> run, Map<String, String> secrets, String expTarget) throws AbortException {
+        List<DomainRequirement> targetDomain = URIRequirementBuilder.fromUri(expTarget).build();
         if (targetCredentialsId != null) {
             StandardUsernamePasswordCredentials up = CredentialsProvider.findCredentialById(
-                    targetCredentialsId, StandardUsernamePasswordCredentials.class, run, Collections.emptyList());
+                    targetCredentialsId, StandardUsernamePasswordCredentials.class, run, targetDomain);
             if (up == null) {
                 throw new AbortException("[Levo DAST] Target login credential '" + targetCredentialsId
-                        + "' not found (expected a 'Username with password' credential).");
+                        + "' not found" + domainHint(run, targetCredentialsId, StandardUsernamePasswordCredentials.class, expTarget)
+                        + " (expected a 'Username with password' credential).");
             }
             secrets.put("LEVOAI_USERNAME", up.getUsername());
             secrets.put("LEVOAI_PASSWORD", up.getPassword().getPlainText());
         }
         if (tokenCredentialsId != null) {
             StringCredentials token = CredentialsProvider.findCredentialById(
-                    tokenCredentialsId, StringCredentials.class, run, Collections.emptyList());
+                    tokenCredentialsId, StringCredentials.class, run, targetDomain);
             if (token == null) {
                 throw new AbortException("[Levo DAST] Token credential '" + tokenCredentialsId
-                        + "' not found (expected a 'Secret text' credential).");
+                        + "' not found" + domainHint(run, tokenCredentialsId, StringCredentials.class, expTarget)
+                        + " (expected a 'Secret text' credential).");
             }
             secrets.put("LEVOAI_TOKEN", token.getSecret().getPlainText());
         }
         if (llmCredentialsId != null) {
+            // Sent to the LLM provider, not to the target, so it is not scoped to the target host.
             StringCredentials key = CredentialsProvider.findCredentialById(
                     llmCredentialsId, StringCredentials.class, run, Collections.emptyList());
             if (key == null) {
@@ -632,6 +686,67 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
             }
             secrets.put("anthropic".equalsIgnoreCase(llmProvider) ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY",
                     key.getSecret().getPlainText());
+        }
+    }
+
+    private static <C extends com.cloudbees.plugins.credentials.common.IdCredentials> String domainHint(
+            Run<?, ?> run, String id, Class<C> type, String target) {
+        // Only says whether the ID exists at all; never resolves or prints the secret.
+        return CredentialsProvider.findCredentialById(id, type, run, Collections.emptyList()) != null
+                ? " for target host " + URI.create(target).getHost() + " (it is in a credentials domain that does not "
+                  + "include this host)"
+                : "";
+    }
+
+    /** Why {@code path} cannot be used as the config file path, or null when it is fine. Public for form checks. */
+    @CheckForNull
+    static String configPathProblem(@CheckForNull String path) {
+        if (path == null) {
+            return null;
+        }
+        String p = path.trim();
+        if (p.startsWith("/") || p.startsWith("\\") || p.startsWith("~") || p.matches("^[A-Za-z]:.*")) {
+            return "must be a path relative to the workspace";
+        }
+        for (String segment : p.split("[/\\\\]")) {
+            if ("..".equals(segment)) {
+                return "must not contain '..'";
+            }
+        }
+        if (p.contains(":")) {
+            return "must not contain ':'";
+        }
+        return null;
+    }
+
+    /** Options that would override where the step reads its config or writes the report it evaluates. */
+    @CheckForNull
+    static String extraArgsProblem(@CheckForNull String extra) {
+        if (extra == null) {
+            return null;
+        }
+        for (String t : Util.tokenize(extra)) {
+            if (t.equals("--config") || t.startsWith("--config=") || t.startsWith("--output")) {
+                return "'" + t + "' is set by the step and cannot be overridden (use the Config file field).";
+            }
+        }
+        return null;
+    }
+
+    /** Real path of the file if it lies inside {@code workspace} (after resolving symbolic links), else null. */
+    static final class RealPathInside extends MasterToSlaveFileCallable<String> {
+        private static final long serialVersionUID = 1L;
+        private final String workspace;
+
+        RealPathInside(String workspace) {
+            this.workspace = workspace;
+        }
+
+        @Override
+        public String invoke(File f, VirtualChannel channel) throws IOException {
+            Path real = f.toPath().toRealPath();
+            Path ws = new File(workspace).toPath().toRealPath();
+            return real.startsWith(ws) && !real.equals(ws) ? real.toString() : null;
         }
     }
 
@@ -690,35 +805,46 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
         }
 
         @POST
-        public ListBoxModel doFillTargetCredentialsIdItems(@AncestorInPath Item item, @QueryParameter String targetCredentialsId) {
+        public ListBoxModel doFillTargetCredentialsIdItems(@AncestorInPath Item item, @QueryParameter String targetCredentialsId,
+                                                           @QueryParameter String targetUrl) {
             StandardListBoxModel result = new StandardListBoxModel();
             if (cannotList(item)) {
                 return result.includeCurrentValue(targetCredentialsId);
             }
+            // Only credentials whose domain matches the target host (as at build time).
             return result.includeEmptyValue()
                     .includeMatchingAs(ACL.SYSTEM2, item, StandardUsernamePasswordCredentials.class,
-                            URIRequirementBuilder.create().build(), CredentialsMatchers.always())
+                            targetDomain(targetUrl), CredentialsMatchers.always())
                     .includeCurrentValue(targetCredentialsId);
         }
 
         @POST
-        public ListBoxModel doFillTokenCredentialsIdItems(@AncestorInPath Item item, @QueryParameter String tokenCredentialsId) {
-            return stringCredentials(item, tokenCredentialsId);
+        public ListBoxModel doFillTokenCredentialsIdItems(@AncestorInPath Item item, @QueryParameter String tokenCredentialsId,
+                                                          @QueryParameter String targetUrl) {
+            return stringCredentials(item, tokenCredentialsId, targetDomain(targetUrl));
         }
 
         @POST
         public ListBoxModel doFillLlmCredentialsIdItems(@AncestorInPath Item item, @QueryParameter String llmCredentialsId) {
-            return stringCredentials(item, llmCredentialsId);
+            // Sent to the LLM provider, not to the target.
+            return stringCredentials(item, llmCredentialsId, URIRequirementBuilder.create().build());
         }
 
-        private static ListBoxModel stringCredentials(Item item, String current) {
+        private static List<DomainRequirement> targetDomain(@CheckForNull String targetUrl) {
+            String v = Util.fixEmptyAndTrim(targetUrl);
+            if (v == null || v.contains("${")) {
+                return URIRequirementBuilder.create().build();
+            }
+            return URIRequirementBuilder.fromUri(v).build();
+        }
+
+        private static ListBoxModel stringCredentials(Item item, String current, List<DomainRequirement> domain) {
             StandardListBoxModel result = new StandardListBoxModel();
             if (cannotList(item)) {
                 return result.includeCurrentValue(current);
             }
             return result.includeEmptyValue()
-                    .includeMatchingAs(ACL.SYSTEM2, item, StringCredentials.class,
-                            URIRequirementBuilder.create().build(), CredentialsMatchers.always())
+                    .includeMatchingAs(ACL.SYSTEM2, item, StringCredentials.class, domain, CredentialsMatchers.always())
                     .includeCurrentValue(current);
         }
 
@@ -819,10 +945,32 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
                 item.checkPermission(Item.CONFIGURE);
             }
             String v = Util.fixEmptyAndTrim(value);
-            if (v != null && (v.startsWith("/") || v.matches("^[A-Za-z]:.*"))) {
-                return FormValidation.warning("Use a path relative to the workspace, e.g. .levo/levo-dast.yml");
+            String problem = v == null || v.contains("${") ? null : configPathProblem(v);
+            if (problem != null) {
+                return FormValidation.error("The config file " + problem + ", e.g. .levo/levo-dast.yml");
             }
             return FormValidation.ok();
+        }
+
+        @POST
+        public FormValidation doCheckExtraArgs(@AncestorInPath Item item, @QueryParameter String value) {
+            if (item != null) {
+                item.checkPermission(Item.CONFIGURE);
+            }
+            String problem = extraArgsProblem(Util.fixEmptyAndTrim(value));
+            return problem == null ? FormValidation.ok() : FormValidation.error(problem);
+        }
+
+        @POST
+        public FormValidation doCheckImageTag(@AncestorInPath Item item, @QueryParameter String value) {
+            if (item != null) {
+                item.checkPermission(Item.CONFIGURE);
+            }
+            String v = Util.fixEmptyAndTrim(value);
+            if (v == null || ShadownetDockerTool.isValidImageTag(v)) {
+                return FormValidation.ok();
+            }
+            return FormValidation.error("Use a tag (e.g. 1.4.164) or a digest (sha256: followed by 64 hex characters)");
         }
     }
 

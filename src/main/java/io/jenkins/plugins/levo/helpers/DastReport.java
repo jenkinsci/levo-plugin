@@ -67,7 +67,7 @@ public final class DastReport {
 
         Finding(JSONObject o) {
             name = str(o, "name", "Unnamed finding");
-            severity = normalizeSeverity(str(o, "severity", "info"));
+            severity = classifySeverity(str(o, "severity", ""));
             category = str(o, "category", "general");
             url = str(o, "url", "");
             method = str(o, "method", "");
@@ -88,7 +88,12 @@ public final class DastReport {
     }
 
     /**
-     * @throws IllegalArgumentException when the text is not a JSON object (e.g. a SARIF report or a truncated file)
+     * Fail-closed: severity counts are the per-severity maximum of the summary ({@code findings.by_severity}) and
+     * the details ({@code findings_details}), and an unknown or missing severity counts as critical.
+     *
+     * @throws IllegalArgumentException when the text is not a Levo DAST report: not a JSON object, or a JSON object
+     *         with neither {@code scan_id} nor {@code findings}/{@code findings_details} (e.g. a SARIF report or an
+     *         error document)
      */
     @NonNull
     public static DastReport parse(@NonNull String json) {
@@ -101,20 +106,24 @@ public final class DastReport {
         if (root == null || root.isNullObject()) {
             throw new IllegalArgumentException("Levo DAST report is empty");
         }
-        Map<String, Integer> counts = new LinkedHashMap<>();
-        for (String s : SEVERITIES) {
-            counts.put(s, 0);
+        String rawScanId = root.optString("scan_id", "");
+        boolean hasScanId = !rawScanId.isEmpty() && !"null".equals(rawScanId);
+        boolean hasFindings = root.opt("findings") instanceof JSONObject && !root.getJSONObject("findings").isNullObject();
+        boolean hasDetails = root.opt("findings_details") instanceof JSONArray;
+        if (!hasScanId && !hasFindings && !hasDetails) {
+            String hint = root.has("runs") || root.has("$schema") ? " (looks like SARIF)" : "";
+            throw new IllegalArgumentException("not a Levo DAST scan report" + hint
+                    + ": it has neither scan_id nor findings");
         }
+        Map<String, Integer> summaryCounts = zeroCounts();
         int total = 0;
-        JSONObject summary = root.optJSONObject("findings");
-        if (summary != null && !summary.isNullObject()) {
+        JSONObject summary = hasFindings ? root.getJSONObject("findings") : null;
+        if (summary != null) {
             JSONObject by = summary.optJSONObject("by_severity");
             if (by != null && !by.isNullObject()) {
                 for (Object key : by.keySet()) {
-                    String sev = normalizeSeverity(String.valueOf(key));
-                    if (counts.containsKey(sev)) {
-                        counts.put(sev, counts.get(sev) + by.optInt(String.valueOf(key), 0));
-                    }
+                    summaryCounts.merge(classifySeverity(String.valueOf(key)),
+                            Math.max(0, by.optInt(String.valueOf(key), 0)), Integer::sum);
                 }
             }
             total = summary.optInt("total", 0);
@@ -129,21 +138,21 @@ public final class DastReport {
                 }
             }
         }
-        int counted = counts.values().stream().mapToInt(Integer::intValue).sum();
-        if (counted == 0 && !findings.isEmpty()) {
-            // Summary missing: derive counts from the details.
-            for (Finding f : findings) {
-                counts.merge(f.severity, 1, Integer::sum);
-            }
-            counted = findings.size();
+        Map<String, Integer> detailCounts = zeroCounts();
+        for (Finding f : findings) {
+            detailCounts.merge(f.severity, 1, Integer::sum);
         }
+        // The summary and the details can disagree (e.g. a truncated details list, or a summary that drops a
+        // severity it does not know): take the larger count per severity so the gate never under-counts.
+        Map<String, Integer> counts = zeroCounts();
+        for (String sev : SEVERITIES) {
+            counts.put(sev, Math.max(summaryCounts.get(sev), detailCounts.get(sev)));
+        }
+        int counted = counts.values().stream().mapToInt(Integer::intValue).sum();
         if (total < counted) {
             total = counted;
         }
-        String scanId = root.optString("scan_id", "");
-        if ("null".equals(scanId)) {
-            scanId = "";
-        }
+        String scanId = hasScanId ? rawScanId : "";
         return new DastReport(scanId, root.optString("target_url", ""), total,
                 Collections.unmodifiableMap(counts), Collections.unmodifiableList(findings));
     }
@@ -191,6 +200,20 @@ public final class DastReport {
             return -1;
         }
         return SEVERITIES.indexOf(normalizeSeverity(severity));
+    }
+
+    private static Map<String, Integer> zeroCounts() {
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (String s : SEVERITIES) {
+            counts.put(s, 0);
+        }
+        return counts;
+    }
+
+    /** Severity of a reported finding; anything unknown (or missing) counts as critical so the gate fails closed. */
+    static String classifySeverity(String raw) {
+        String s = normalizeSeverity(raw);
+        return SEVERITIES.contains(s) ? s : "critical";
     }
 
     static String normalizeSeverity(String raw) {

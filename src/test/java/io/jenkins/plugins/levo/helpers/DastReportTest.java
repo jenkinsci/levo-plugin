@@ -50,11 +50,42 @@ class DastReportTest {
     }
 
     @Test
-    void toleratesMissingSections() {
-        DastReport r = DastReport.parse("{\"scan_id\": null, \"target_url\": \"https://t\"}");
-        assertEquals("", r.getScanId());
+    void scanIdAloneIsAReport() {
+        DastReport r = DastReport.parse("{\"scan_id\": \"s-1\", \"target_url\": \"https://t\"}");
+        assertEquals("s-1", r.getScanId());
         assertEquals(0, r.getTotal());
-        assertEquals(0, r.countAtOrAbove("low"));
+    }
+
+    @Test
+    void rejectsJsonThatIsNotAScanReport() {
+        // Fail closed: these used to parse as a clean report and PASS the gate.
+        assertThrows(IllegalArgumentException.class, () -> DastReport.parse("{\"scan_id\": null, \"target_url\": \"https://t\"}"));
+        assertThrows(IllegalArgumentException.class, () -> DastReport.parse("{\"error\": \"unauthorized\"}"));
+        assertThrows(IllegalArgumentException.class, () -> DastReport.parse("{}"));
+        IllegalArgumentException sarif = assertThrows(IllegalArgumentException.class, () -> DastReport.parse(
+                "{\"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\", \"version\": \"2.1.0\", \"runs\": []}"));
+        assertTrue(sarif.getMessage().contains("SARIF"), sarif.getMessage());
+    }
+
+    @Test
+    void summaryAndDetailsDisagreeTakesTheMaxPerSeverity() {
+        // Summary says no critical, the details have one; the details say no medium, the summary has two.
+        DastReport r = DastReport.parse("{\"scan_id\": \"s\", \"findings\": {\"total\": 2, \"by_severity\": "
+                + "{\"critical\": 0, \"medium\": 2}}, \"findings_details\": [{\"name\": \"a\", \"severity\": \"critical\"}]}");
+        assertEquals(1, r.count("critical"));
+        assertEquals(2, r.count("medium"));
+        assertEquals(3, r.getTotal());
+        assertEquals(1, r.countAtOrAbove("critical"));
+    }
+
+    @Test
+    void unknownSeverityCountsAsCritical() {
+        DastReport r = DastReport.parse("{\"scan_id\": \"s\", \"findings_details\": [{\"name\": \"a\", \"severity\": \"urgent\"}, "
+                + "{\"name\": \"b\"}]}");
+        assertEquals(2, r.count("critical"), "unknown and missing severities fail closed");
+        DastReport summaryOnly = DastReport.parse("{\"findings\": {\"by_severity\": {\"blocker\": 2, \"low\": 1}}}");
+        assertEquals(2, summaryOnly.count("critical"));
+        assertEquals(2, summaryOnly.countAtOrAbove("critical"));
     }
 
     @Test

@@ -2,6 +2,7 @@ package io.jenkins.plugins.levo.helpers;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -135,5 +136,18 @@ class ShadownetDockerToolTest {
     void imageTag() {
         assertEquals("levoai/levoai-shadownet:stable", ShadownetDockerTool.image(" "));
         assertEquals("levoai/levoai-shadownet:1.4.164", ShadownetDockerTool.image("1.4.164"));
+        String digest = "sha256:" + "0123456789abcdef".repeat(4);
+        assertEquals("levoai/levoai-shadownet@" + digest, ShadownetDockerTool.image(digest));
+        assertTrue(ShadownetDockerTool.isValidImageTag(digest));
+        assertFalse(ShadownetDockerTool.isValidImageTag("sha256:abc"));
+        assertFalse(ShadownetDockerTool.isValidImageTag("stable --privileged"));
+        assertFalse(ShadownetDockerTool.isValidImageTag("-x"));
+        assertThrows(IllegalArgumentException.class, () -> ShadownetDockerTool.image("bad tag"));
+    }
+
+    @Test
+    void mountPathsWithColonsAreRejected() {
+        assertThrows(IllegalArgumentException.class,
+                () -> ShadownetDockerTool.dockerRun("docker", "/h", "/r", null, "n", "/ws/a:b.yml", List.of()));
     }
 }

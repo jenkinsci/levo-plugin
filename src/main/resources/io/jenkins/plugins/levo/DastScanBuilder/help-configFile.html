@@ -1,3 +1,4 @@
 <div>
 <p>Optional path, relative to the workspace, of a <code>levo-dast.yml</code> scan configuration (the same format as <code>shadownet scan --config</code> and the Levo GitHub Action). Settings in this step override the file. Used in both modes.</p>
+<p>The file must be inside the workspace: absolute paths, <code>..</code>, <code>:</code> and symbolic links that point outside the workspace are rejected. It is mounted read-only into the scanner container.</p>
 </div>

@@ -35,7 +35,6 @@ import hudson.EnvVars;
 import hudson.FilePath;
 import hudson.Launcher;
 import hudson.model.Computer;
-import hudson.model.Executor;
 import hudson.model.Node;
 import hudson.model.Run;
 import hudson.model.TaskListener;
@@ -158,9 +157,29 @@ public final class ShadownetDockerTool {
         return (base + suffix).replaceAll("-{2,}", "-");
     }
 
+    private static final java.util.regex.Pattern TAG_RE = java.util.regex.Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}");
+    private static final java.util.regex.Pattern DIGEST_RE = java.util.regex.Pattern.compile("sha256:[a-f0-9]{64}");
+
+    /** A Docker tag (e.g. {@code 1.4.164}) or a content digest ({@code sha256:<64 hex>}) for pinning; blank = default. */
+    public static boolean isValidImageTag(@CheckForNull String tag) {
+        if (LevoUrls.isBlank(tag)) {
+            return true;
+        }
+        String t = tag.trim();
+        return TAG_RE.matcher(t).matches() || DIGEST_RE.matcher(t).matches();
+    }
+
+    /** {@code image:tag}, or {@code image@sha256:...} when {@code tag} is a digest. */
     @NonNull
     public static String image(@CheckForNull String tag) {
-        return IMAGE + ":" + (LevoUrls.isBlank(tag) ? DEFAULT_TAG : tag.trim());
+        if (LevoUrls.isBlank(tag)) {
+            return IMAGE + ":" + DEFAULT_TAG;
+        }
+        String t = tag.trim();
+        if (!isValidImageTag(t)) {
+            throw new IllegalArgumentException("Invalid image tag: " + t);
+        }
+        return IMAGE + (t.startsWith("sha256:") ? "@" : ":") + t;
     }
 
     /** {@code docker run} prefix shared by login and scan. */
@@ -168,6 +187,12 @@ public final class ShadownetDockerTool {
     public static ArgumentListBuilder dockerRun(@NonNull String docker, @NonNull String homePath, @NonNull String reportsPath,
                                          @CheckForNull String uidGid, @NonNull String containerName,
                                          @CheckForNull String configFilePath, @NonNull Iterable<String> envNames) {
+        for (String path : new String[] {homePath, reportsPath, configFilePath}) {
+            // "-v host:container:mode" cannot express a host path with ':'.
+            if (path != null && path.contains(":")) {
+                throw new IllegalArgumentException("Docker cannot mount a path containing ':': " + path);
+            }
+        }
         ArgumentListBuilder a = new ArgumentListBuilder(docker, "run", "--rm", "--name", containerName);
         if (uidGid != null) {
             a.add("--user", uidGid);
@@ -297,9 +322,11 @@ public final class ShadownetDockerTool {
         final TaskListener listener;
         final EnvVars procEnv;
         final String docker;
+        /** Values to mask in container output. */
+        final List<String> secretValues = new ArrayList<>();
 
-        public Context(@NonNull Run<?, ?> run, @NonNull Launcher launcher, @NonNull TaskListener listener,
-                       @NonNull EnvVars buildEnv, @NonNull Map<String, String> secrets,
+        public Context(@NonNull Run<?, ?> run, @NonNull FilePath workspace, @NonNull Launcher launcher,
+                       @NonNull TaskListener listener, @NonNull EnvVars buildEnv, @NonNull Map<String, String> secrets,
                        @CheckForNull String dockerToolName) throws IOException, InterruptedException {
             this.run = run;
             this.launcher = launcher;
@@ -313,16 +340,28 @@ public final class ShadownetDockerTool {
             for (Map.Entry<String, String> e : secrets.entrySet()) {
                 if (e.getValue() != null && !e.getValue().isEmpty()) {
                     this.procEnv.put(e.getKey(), e.getValue());
+                    if (!NOT_SECRET.contains(e.getKey())) {
+                        this.secretValues.add(e.getValue());
+                    }
                 }
             }
-            this.docker = dockerExecutable(run, launcher, buildEnv, dockerToolName);
+            this.docker = dockerExecutable(workspace, launcher, buildEnv, dockerToolName);
+        }
+
+        /** The build log, with every secret value replaced by {@code ****}. */
+        SecretMaskingOutputStream maskedLog() {
+            return new SecretMaskingOutputStream(listener.getLogger(), secretValues);
         }
     }
 
-    private static String dockerExecutable(Run<?, ?> run, Launcher launcher, EnvVars env, @CheckForNull String toolName)
+    /** Forwarded variables that are configuration, not secrets (masking them would only garble the log). */
+    static final List<String> NOT_SECRET = List.of("LEVOAI_ORG_ID", "LEVOAI_BASE_URL", "LEVOAI_SATELLITE_URL", "LEVOAI_USERNAME");
+
+    private static String dockerExecutable(FilePath workspace, Launcher launcher, EnvVars env, @CheckForNull String toolName)
             throws IOException, InterruptedException {
-        // In Pipeline the node is not reachable from the run; the tool then resolves without node-specific overrides.
-        Node node = Optional.ofNullable(run.getExecutor()).map(Executor::getOwner).map(Computer::getNode).orElse(null);
+        // The node that runs this step is the one that owns the workspace (inside node('x') {} in Pipeline, too);
+        // Run.getExecutor() would be the controller's flyweight executor there.
+        Node node = Optional.ofNullable(workspace.toComputer()).map(Computer::getNode).orElse(null);
         return DockerTool.getExecutable(toolName, node, launcher.getListener(), env);
     }
 
@@ -352,8 +391,14 @@ public final class ShadownetDockerTool {
     public static void pull(@NonNull Context c, @NonNull String image) throws IOException, InterruptedException {
         PrintStream log = c.listener.getLogger();
         log.println("[Levo DAST] Pulling " + image + " (the first pull is ~3 GB) ...");
-        int code = c.launcher.launch().cmds(new ArgumentListBuilder(c.docker, "pull", image)).envs(c.procEnv)
-                .stdout(c.listener).quiet(true).start().joinWithTimeout(PULL_TIMEOUT_S, TimeUnit.SECONDS, c.listener);
+        SecretMaskingOutputStream out = c.maskedLog();
+        int code;
+        try {
+            code = c.launcher.launch().cmds(new ArgumentListBuilder(c.docker, "pull", image)).envs(c.procEnv)
+                    .stdout(out).quiet(true).start().joinWithTimeout(PULL_TIMEOUT_S, TimeUnit.SECONDS, c.listener);
+        } finally {
+            out.flushLine();
+        }
         if (code != 0) {
             throw new AbortException("[Levo DAST] Could not pull " + image + " (exit " + code
                     + "). Check that the agent can reach Docker Hub (or pre-pull/mirror the image).");
@@ -375,8 +420,11 @@ public final class ShadownetDockerTool {
     public static int runContainer(@NonNull Context c, @NonNull ArgumentListBuilder args, @NonNull String containerName,
                                    long timeoutSeconds, int stopGraceSeconds) throws IOException, InterruptedException {
         long start = System.nanoTime();
+        SecretMaskingOutputStream out = c.maskedLog();
         try {
-            int code = c.launcher.launch().cmds(args).envs(c.procEnv).stdout(c.listener).quiet(false).start()
+            // Secrets are forwarded by name only, so masked arguments are not needed; the output may still echo
+            // a secret value from the container's environment, so it is masked.
+            int code = c.launcher.launch().cmds(args).envs(c.procEnv).stdout(out).quiet(false).start()
                     .joinWithTimeout(timeoutSeconds, TimeUnit.SECONDS, c.listener);
             long elapsed = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start);
             if (elapsed >= timeoutSeconds) {
@@ -390,6 +438,7 @@ public final class ShadownetDockerTool {
             throw e;
         } finally {
             stopQuietly(c, containerName, stopGraceSeconds);
+            out.flushLine();
         }
     }
 
