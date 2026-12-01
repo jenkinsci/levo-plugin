@@ -37,7 +37,7 @@
 
     <f:radioBlock name="executionMode" value="levo" inline="true" title="${%Run on Levo - cloud or on-prem DAST runner}"
                   checked="${instance.executionMode == 'levo'}">
-        <f:description>${%Levo runs the scan and this step waits for the result.}</f:description>
+        <f:description>Levo runs the scan (shadownet remote-scan) and this step waits for the result.</f:description>
         <f:radioBlock name="runOn" value="cloud" inline="true" title="${%Levo Cloud}"
                       checked="${instance == null || instance.runOn == null || instance.runOn == 'cloud'}">
         </f:radioBlock>
@@ -102,7 +102,7 @@
         <f:entry title="${%Docker tool}" field="dockerToolName">
             <f:textbox/>
         </f:entry>
-        <f:entry title="${%Extra CLI arguments}" field="extraArgs">
+        <f:entry title="Extra CLI arguments (agent mode only)" field="extraArgs">
             <f:textbox/>
         </f:entry>
     </f:advanced>

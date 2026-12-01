@@ -58,7 +58,6 @@ import hudson.util.FormValidation;
 import hudson.util.ListBoxModel;
 import io.jenkins.plugins.levo.credentials.LevoCLICredentials;
 import io.jenkins.plugins.levo.helpers.DastReport;
-import io.jenkins.plugins.levo.helpers.LevoDockerTool;
 import io.jenkins.plugins.levo.helpers.LevoUrls;
 import io.jenkins.plugins.levo.helpers.ShadownetDockerTool;
 import jenkins.model.Jenkins;
@@ -70,8 +69,8 @@ import jenkins.tasks.SimpleBuildStep;
  *
  * <ul>
  *   <li><b>agent</b> mode runs {@code levoai/levoai-shadownet} in Docker on the build agent.</li>
- *   <li><b>levo</b> mode runs the scan on Levo Cloud or an on-prem DAST runner via {@code levo remote-dast-scan}
- *       and waits for it.</li>
+ *   <li><b>levo</b> mode runs {@code shadownet remote-scan} from the same image: the scan runs on Levo Cloud or an
+ *       on-prem DAST runner and the step waits for it.</li>
  * </ul>
  * Both modes produce {@code levo-dast-reports/scan-report.json} and {@code levo-dast-reports/junit.xml}.
  */
@@ -421,38 +420,24 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
         Map<String, String> secrets = ShadownetDockerTool.secrets();
         resolveTargetSecrets(run, secrets);
 
-        // 3. Run.
+        // 3. Run (both modes write the report to levo-dast-reports/scan-report.json).
         FilePath reportsDir = workspace.child(ShadownetDockerTool.REPORTS_DIR);
         FilePath report = reportsDir.child(ShadownetDockerTool.REPORT_FILE);
-        int exitCode;
-        boolean timedOut;
+        int exitCode = runShadownet(run, workspace, env, launcher, listener, levo, expTarget, expEnvironment,
+                expScanName, config, secrets, levoMode);
+        boolean timedOut = exitCode == Integer.MIN_VALUE;
         if (levoMode) {
-            if (reportsDir.exists()) {
-                reportsDir.deleteContents();
+            if (exitCode == ShadownetDockerTool.REMOTE_EXIT_USAGE) {
+                throw new AbortException("[Levo DAST] shadownet remote-scan rejected the request (exit 3: "
+                        + "authentication, profile or configuration) - see the log above.");
             }
-            reportsDir.mkdirs();
-            exitCode = runOnLevo(run, workspace, env, launcher, listener, levo, expTarget, expEnvironment,
-                    expScanName, config, secrets);
-            timedOut = exitCode == Integer.MIN_VALUE;
-            FilePath cliReport = workspace.child(LevoDockerTool.LEVO_REPORTS_FOLDER_NAME).child(LevoDockerTool.REMOTE_DAST_REPORT_FILE);
-            if (cliReport.exists()) {
-                cliReport.copyTo(report);
-            }
-            if (exitCode == LevoDockerTool.REMOTE_DAST_EXIT_USAGE) {
-                throw new AbortException("[Levo DAST] The Levo CLI rejected the request (exit 3: authentication, "
-                        + "environment or configuration) - see the log above.");
-            }
-            if (exitCode == LevoDockerTool.REMOTE_DAST_EXIT_SCAN_FAILED) {
+            if (exitCode == ShadownetDockerTool.REMOTE_EXIT_SCAN_FAILED) {
                 throw new AbortException("[Levo DAST] The scan did not complete in Levo (failed, cancelled, timed out "
                         + "or no runner picked it up) - see the log above.");
             }
             if (exitCode == 130 || exitCode == 143) {
-                throw new AbortException("[Levo DAST] The Levo CLI was interrupted (exit " + exitCode + ").");
+                throw new AbortException("[Levo DAST] shadownet remote-scan was interrupted (exit " + exitCode + ").");
             }
-        } else {
-            exitCode = runOnAgent(run, workspace, env, launcher, listener, levo, expTarget, expEnvironment,
-                    expScanName, config, secrets);
-            timedOut = exitCode == Integer.MIN_VALUE;
         }
 
         // 4. Evaluate the report.
@@ -498,13 +483,30 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
         }
     }
 
-    private int runOnAgent(Run<?, ?> run, FilePath workspace, EnvVars env, Launcher launcher, TaskListener listener,
-                           LevoCLICredentials levo, String expTarget, String expEnvironment,
-                           String expScanName, @CheckForNull FilePath config, Map<String, String> secrets)
+    /**
+     * Pulls the image, logs in with {@code shadownet login} and runs {@code shadownet scan} (agent mode) or
+     * {@code shadownet remote-scan} (levo mode).
+     *
+     * @return the scanner's exit code; {@link Integer#MIN_VALUE} when the wait timed out
+     */
+    private int runShadownet(Run<?, ?> run, FilePath workspace, EnvVars env, Launcher launcher, TaskListener listener,
+                             LevoCLICredentials levo, String expTarget, String expEnvironment,
+                             String expScanName, @CheckForNull FilePath config, Map<String, String> secrets,
+                             boolean levoMode)
             throws IOException, InterruptedException {
         PrintStream log = listener.getLogger();
         String apiUrl = LevoUrls.apiUrl(levo.getBaseUrl());
-        if (satelliteUrl == null && !LevoUrls.isConventionalApiHost(apiUrl)) {
+        if (levoMode) {
+            // remote-scan reads the LLM key from LEVOAI_LLM_API_KEY.
+            String llm = secrets.remove("OPENAI_API_KEY");
+            String anthropic = secrets.remove("ANTHROPIC_API_KEY");
+            if (llm == null) {
+                llm = anthropic;
+            }
+            if (llm != null) {
+                secrets.put("LEVOAI_LLM_API_KEY", llm);
+            }
+        } else if (satelliteUrl == null && !LevoUrls.isConventionalApiHost(apiUrl)) {
             log.println("[Levo DAST] WARNING: cannot derive the satellite URL from base URL " + apiUrl
                     + "; using " + LevoUrls.DEFAULT_SATELLITE_URL + ". Set 'Satellite URL' if that is wrong.");
         }
@@ -536,6 +538,10 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
                         + expEnvironment + "' exists in the organization's default workspace.");
             }
 
+            if (levoMode) {
+                return runRemoteScan(run, env, listener, ctx, dirs, uidGid, image, names, expTarget, expScanName, config);
+            }
+
             // Scan.
             ShadownetDockerTool.ScanOptions o = new ShadownetDockerTool.ScanOptions();
             o.targetUrl = expTarget;
@@ -565,44 +571,36 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
         }
     }
 
-    private int runOnLevo(Run<?, ?> run, FilePath workspace, EnvVars env, Launcher launcher, TaskListener listener,
-                          LevoCLICredentials levo, String expTarget, String expEnvironment,
-                          String expScanName, @CheckForNull FilePath config, Map<String, String> secrets)
-            throws IOException, InterruptedException {
-        LevoDockerTool.RemoteDastOptions o = new LevoDockerTool.RemoteDastOptions();
-        o.env = expEnvironment;
+    private int runRemoteScan(Run<?, ?> run, EnvVars env, TaskListener listener, ShadownetDockerTool.Context ctx, ShadownetDockerTool.Dirs dirs,
+                              @CheckForNull String uidGid, String image, java.util.List<String> names, String expTarget,
+                              String expScanName, @CheckForNull FilePath config) throws IOException, InterruptedException {
+        ShadownetDockerTool.RemoteScanOptions o = new ShadownetDockerTool.RemoteScanOptions();
         o.targetUrl = expTarget;
+        o.hasConfigFile = config != null;
         // Same login and depth settings as agent mode; a config file's values apply when the step leaves them unset.
         o.authStrategy = "none".equals(authStrategy) && config != null ? null : authStrategy;
         o.loginUrl = expand(env, loginUrl);
         o.scanDepth = scanDepth;
-        if (config != null) {
-            // The workspace is mounted at /home/levo/work in the Levo CLI container.
-            String rel = workspace.toURI().relativize(config.toURI()).getPath();
-            o.configPath = "/home/levo/work/" + rel;
-        }
         o.scanName = expScanName;
         o.runOn = runOn;
         // A runner group only applies to on-prem runners.
-        o.runnerGroup = "on-prem".equals(runOn) ? expand(env, runnerGroup) : null;
-        // The scan gets the step's budget; the CLI waits longer because analysis and upload follow the budget.
+        boolean onPrem = "on-prem".equals(runOn);
+        o.runnerGroup = onPrem ? expand(env, runnerGroup) : null;
+        // The scan gets the step's budget; remote-scan waits longer because analysis and upload follow the budget.
         o.scanTimeoutSeconds = timeoutSeconds > 0 ? Math.max(timeoutSeconds, 60) : 0;
         o.timeoutSeconds = (timeoutSeconds > 0 ? timeoutSeconds : 600) + 1800;
         o.queueTimeoutSeconds = queueTimeoutSeconds > 0 ? queueTimeoutSeconds : 900;
-        // The Levo CLI reads the LLM key from LEVOAI_LLM_API_KEY.
-        String llm = secrets.remove("OPENAI_API_KEY");
-        if (llm == null) {
-            llm = secrets.remove("ANTHROPIC_API_KEY");
-        } else {
-            secrets.remove("ANTHROPIC_API_KEY");
-        }
-        if (llm != null) {
-            secrets.put("LEVOAI_LLM_API_KEY", llm);
-        }
-        String workdir = launcher.isUnix() ? workspace.getRemote() : workspace.toURI().getPath();
-        return LevoDockerTool.runLevoRemoteDastScan(run, launcher, env, workdir, o, secrets,
-                levo.getAuthorizationKey(), levo.getOrganizationId().trim(), levo.getBaseUrl(),
-                ShadownetDockerTool.containerName(run, "remote"), dockerToolName);
+
+        String name = ShadownetDockerTool.containerName(run, "remote");
+        ArgumentListBuilder remote = ShadownetDockerTool.dockerRun(ctx, dirs, uidGid, name,
+                config == null ? null : config.getRemote(), names);
+        remote.add(image);
+        ShadownetDockerTool.addRemoteScanArgs(remote, o);
+        listener.getLogger().println("[Levo DAST] Starting the scan of " + expTarget + " on "
+                + (onPrem ? "your on-prem DAST runner" : "Levo Cloud") + " and waiting for it");
+        return ShadownetDockerTool.runContainer(ctx, remote, name,
+                (long) o.timeoutSeconds + o.queueTimeoutSeconds + ShadownetDockerTool.REMOTE_WAIT_GRACE_S,
+                ShadownetDockerTool.REMOTE_STOP_GRACE_S);
     }
 
     /** Target-application secrets from Jenkins credentials into scanner env vars. */

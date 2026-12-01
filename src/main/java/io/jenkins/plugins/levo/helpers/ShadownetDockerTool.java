@@ -43,7 +43,9 @@ import hudson.slaves.WorkspaceList;
 import hudson.util.ArgumentListBuilder;
 
 /**
- * Runs the Levo DAST scanner ({@code levoai/levoai-shadownet}) in Docker on the build agent.
+ * Runs the Levo DAST CLI ({@code levoai/levoai-shadownet}) in Docker on the build agent: either
+ * {@code shadownet scan} (the scanner runs here) or {@code shadownet remote-scan} (the scan runs on Levo Cloud or an
+ * on-prem DAST runner, and this only waits for it). Both write the same report.
  *
  * <p>Secrets never appear on a command line: they are put in the docker client's environment and forwarded with
  * {@code -e NAME} (no value), so they show up neither in the build log nor in {@code ps} on the agent.
@@ -62,11 +64,22 @@ public final class ShadownetDockerTool {
     static final int STOP_GRACE_S = 20;
     /** Extra time on top of the scan's own --timeout (whole-scan budget) for login, upload and the stop grace. */
     public static final int SCAN_WAIT_GRACE_S = 600;
+    /** Extra time on top of the remote scan's --timeout and --queue-timeout. */
+    public static final int REMOTE_WAIT_GRACE_S = 300;
+    /** remote-scan cancels the scan in Levo on SIGTERM (within 45 s), so docker stop waits longer than for a local scan. */
+    public static final int REMOTE_STOP_GRACE_S = 60;
+    /** {@code shadownet remote-scan} exit codes (levoai/shadownet#475). 1 = fail-severity reached (unused: the plugin gates itself). */
+    public static final int REMOTE_EXIT_GATE = 1;
+    /** Scan failed, was cancelled, timed out or was not picked up by a runner. */
+    public static final int REMOTE_EXIT_SCAN_FAILED = 2;
+    /** Usage, authentication, profile or configuration error. */
+    public static final int REMOTE_EXIT_USAGE = 3;
 
     /** Environment variable names the scanner reads; only these are ever forwarded into the container. */
     public static final List<String> FORWARDED_ENV = List.of(
-            "LEVOAI_AUTH_KEY", "LEVOAI_ORG_ID", "LEVOAI_BASE_URL", "LEVOAI_SATELLITE_URL", "LEVOAI_ENV_ID",
-            "LEVOAI_USERNAME", "LEVOAI_PASSWORD", "LEVOAI_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY");
+            "LEVOAI_AUTH_KEY", "LEVOAI_ORG_ID", "LEVOAI_BASE_URL", "LEVOAI_SATELLITE_URL",
+            "LEVOAI_USERNAME", "LEVOAI_PASSWORD", "LEVOAI_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+            "LEVOAI_LLM_API_KEY");
 
     private ShadownetDockerTool() {
     }
@@ -93,6 +106,24 @@ public final class ShadownetDockerTool {
         public String llmProvider;
         public boolean hasConfigFile;
         public String extraArgs;
+    }
+
+    /** Options of one {@code shadownet remote-scan}, already validated and env-expanded. */
+    public static final class RemoteScanOptions {
+        public String targetUrl;
+        public boolean hasConfigFile;
+        public String authStrategy;
+        public String loginUrl;
+        public String scanDepth;
+        /** The scan's own budget; 0 leaves the CLI default. */
+        public int scanTimeoutSeconds;
+        public String scanName;
+        public String runOn;
+        public String runnerGroup;
+        /** How long remote-scan waits for the scan to finish. */
+        public int timeoutSeconds;
+        /** How long remote-scan waits for a runner to pick the scan up. */
+        public int queueTimeoutSeconds;
     }
 
     @NonNull
@@ -200,6 +231,40 @@ public final class ShadownetDockerTool {
         }
     }
 
+    /**
+     * Arguments after the image for {@code shadownet remote-scan}. Always {@code --fail-severity none}: the plugin
+     * evaluates the report itself, so exit 1 never means "findings".
+     */
+    public static void addRemoteScanArgs(@NonNull ArgumentListBuilder a, @NonNull RemoteScanOptions o) {
+        a.add("remote-scan", "--target-url", o.targetUrl);
+        if (o.hasConfigFile) {
+            a.add("--config", CONTAINER_CONFIG);
+        }
+        a.add("--non-interactive");
+        if (!LevoUrls.isBlank(o.authStrategy)) {
+            a.add("--auth-strategy", o.authStrategy.trim());
+        }
+        if (!LevoUrls.isBlank(o.loginUrl)) {
+            a.add("--login-url", o.loginUrl);
+        }
+        a.add("--scan-depth", LevoUrls.isBlank(o.scanDepth) ? "smart" : o.scanDepth);
+        if (o.scanTimeoutSeconds > 0) {
+            a.add("--scan-timeout", String.valueOf(o.scanTimeoutSeconds));
+        }
+        if (!LevoUrls.isBlank(o.scanName)) {
+            a.add("--scan-name", o.scanName);
+        }
+        boolean onPrem = "on-prem".equals(o.runOn);
+        a.add("--run-on", onPrem ? "on-prem" : "cloud");
+        if (onPrem && !LevoUrls.isBlank(o.runnerGroup)) {
+            a.add("--runner-group", o.runnerGroup);
+        }
+        a.add("--timeout", String.valueOf(o.timeoutSeconds));
+        a.add("--queue-timeout", String.valueOf(o.queueTimeoutSeconds));
+        a.add("--fail-severity", "none");
+        a.add("--output-file", CONTAINER_REPORTS + "/" + REPORT_FILE);
+    }
+
     /** Names of the given variables that have a non-empty value, in forwarding order. */
     @NonNull
     public static List<String> presentNames(@NonNull Map<String, String> secrets) {
@@ -303,6 +368,12 @@ public final class ShadownetDockerTool {
      */
     public static int runContainer(@NonNull Context c, @NonNull ArgumentListBuilder args, @NonNull String containerName,
                                    long timeoutSeconds) throws IOException, InterruptedException {
+        return runContainer(c, args, containerName, timeoutSeconds, STOP_GRACE_S);
+    }
+
+    /** As {@link #runContainer(Context, ArgumentListBuilder, String, long)} with a custom {@code docker stop} grace. */
+    public static int runContainer(@NonNull Context c, @NonNull ArgumentListBuilder args, @NonNull String containerName,
+                                   long timeoutSeconds, int stopGraceSeconds) throws IOException, InterruptedException {
         long start = System.nanoTime();
         try {
             int code = c.launcher.launch().cmds(args).envs(c.procEnv).stdout(c.listener).quiet(false).start()
@@ -314,21 +385,21 @@ public final class ShadownetDockerTool {
             }
             return code;
         } catch (InterruptedException e) {
+            // The finally block stops it (once).
             c.listener.getLogger().println("[Levo DAST] Build aborted; stopping container " + containerName);
-            stopQuietly(c, containerName);
             throw e;
         } finally {
-            stopQuietly(c, containerName);
+            stopQuietly(c, containerName, stopGraceSeconds);
         }
     }
 
     /** {@code docker stop}; the container is started with --rm so it is removed afterwards. Never throws. */
-    static void stopQuietly(@NonNull Context c, @NonNull String containerName) {
+    static void stopQuietly(@NonNull Context c, @NonNull String containerName, int graceSeconds) {
         try {
-            ArgumentListBuilder a = new ArgumentListBuilder(c.docker, "stop", "-t", String.valueOf(STOP_GRACE_S), containerName);
+            ArgumentListBuilder a = new ArgumentListBuilder(c.docker, "stop", "-t", String.valueOf(graceSeconds), containerName);
             // Use a fresh launcher call; quiet because "No such container" is the normal case.
             c.launcher.launch().cmds(a).envs(c.procEnv).stdout(new java.io.ByteArrayOutputStream()).quiet(true).start()
-                    .joinWithTimeout(STOP_GRACE_S + 30L, TimeUnit.SECONDS, c.listener);
+                    .joinWithTimeout(graceSeconds + 30L, TimeUnit.SECONDS, c.listener);
         } catch (IOException | InterruptedException | RuntimeException e) {
             c.listener.getLogger().println("[Levo DAST] Note: could not stop " + containerName + ": " + e.getMessage());
             if (e instanceof InterruptedException) {

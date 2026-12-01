@@ -118,7 +118,7 @@ Two execution modes:
 | Mode | Where the scan runs | Agent needs |
 |---|---|---|
 | **Run on this agent** (default) | `levoai/levoai-shadownet` in Docker on the build agent | Linux or macOS, Docker 20.10+, ~4 GB free RAM, ~3 GB disk; network access to the target, the Levo API and the Levo satellite of your region |
-| **Run on Levo** | Levo Cloud or your on-prem DAST runner (`levo remote-dast-scan`) | Docker (the small `levoai/levo` image) and access to the Levo API |
+| **Run on Levo** | Levo Cloud or your on-prem DAST runner (`shadownet remote-scan`, same `levoai/levoai-shadownet` image) | Linux or macOS, Docker 20.10+, disk for the shadownet image and access to the Levo API; no access to the target or the satellite |
 
 Required: a **Levo CLI Credentials** credential, a target URL and the Levo **environment** (its name, for example
 `staging`, or its ID). Without an environment, findings are not sent to Levo.
@@ -158,6 +158,8 @@ Behaviour:
 * No report (the scan did not run or crashed) fails the build. A partial report (for example after a timeout) is still evaluated.
 * Secrets (Levo key, target password/token, LLM key) are passed to the containers as environment variables and never
   appear in the build log or on a command line.
+* Both modes use the same `shadownet login`, the same Config file format and the same report. **Extra CLI arguments**
+  apply to *Run on this agent* only.
 * Aborting the build stops the scanner container; in *Run on Levo* mode the scan is cancelled in Levo.
 * Windows agents are not supported.
 

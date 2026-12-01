@@ -310,21 +310,22 @@ class DastScanBuilderTest {
         assertFalse(log.contains(LEVO_KEY), "auth key leaked to the log");
         j.assertLogContains("1 finding(s) at or above 'critical'", run);
         String calls = file("calls.log");
-        assertTrue(calls.contains("pull levoai/levo:stable"), calls);
-        assertTrue(calls.contains("remote-dast-scan --env staging --target-url https://t.example.com"), calls);
-        assertTrue(calls.contains("--run-on on-prem --runner-group dc-1"), calls);
-        assertTrue(calls.contains("--auth-strategy form --login-url https://t.example.com/login --scan-depth smart --scan-timeout 1800"), calls);
-        assertTrue(calls.contains("--timeout 3600 --queue-timeout 900"), calls);
-        assertTrue(calls.contains("--fail-severity none"), calls);
+        assertTrue(calls.contains("pull levoai/levoai-shadownet:stable"), calls);
+        assertFalse(calls.contains("levoai/levo:"), calls);
+        assertTrue(calls.contains("levoai/levoai-shadownet:stable login --env-name staging"), calls);
+        assertTrue(calls.contains("levoai/levoai-shadownet:stable remote-scan --target-url https://t.example.com --non-interactive "
+                + "--auth-strategy form --login-url https://t.example.com/login --scan-depth smart --scan-timeout 1800"), calls);
+        assertTrue(calls.contains("--run-on on-prem --runner-group dc-1 --timeout 3600 --queue-timeout 900 --fail-severity none "
+                + "--output-file /app/reports/scan-report.json"), calls);
         assertFalse(calls.contains(APP_PASSWORD), calls);
         assertFalse(calls.contains(LEVO_KEY), "auth key on a command line");
         assertFalse(calls.contains("--key"), calls);
-        String env = file("env-remote-dast-scan.log");
+        String env = file("env-remote-scan.log");
         assertTrue(env.contains("LEVOAI_AUTH_KEY=" + LEVO_KEY), env);
         assertTrue(env.contains("LEVOAI_PASSWORD=" + APP_PASSWORD), env);
         assertTrue(env.contains("LEVOAI_USERNAME=alice"), env);
         FilePath ws = j.jenkins.getWorkspaceFor(p);
-        assertTrue(ws.child("levo-dast-reports/scan-report.json").exists(), "copied to the agent-mode location");
+        assertTrue(ws.child("levo-dast-reports/scan-report.json").exists(), "written to the agent-mode location");
         assertTrue(ws.child("levo-dast-reports/junit.xml").exists());
     }
 
@@ -335,6 +336,25 @@ class DastScanBuilderTest {
         b.setExecutionMode("levo");
         FreeStyleBuild run = j.buildAndAssertStatus(Result.FAILURE, project(b));
         j.assertLogContains("The scan did not complete in Levo", run);
+    }
+
+    @Test
+    void levoHostedUsageErrorAndLlmKey() throws Exception {
+        scenario("REMOTE_EXIT=3");
+        SystemCredentialsProvider.getInstance().getCredentials().add(new StringCredentialsImpl(CredentialsScope.GLOBAL,
+                "llm-key", "llm", Secret.fromString("LLM-KEY-SECRET-000")));
+        SystemCredentialsProvider.getInstance().save();
+        DastScanBuilder b = agentStep();
+        b.setExecutionMode("levo");
+        b.setLlmProvider("openai");
+        b.setLlmCredentialsId("llm-key");
+        FreeStyleBuild run = j.buildAndAssertStatus(Result.FAILURE, project(b));
+        j.assertLogContains("shadownet remote-scan rejected the request (exit 3", run);
+        String env = file("env-remote-scan.log");
+        assertTrue(env.contains("LEVOAI_LLM_API_KEY=LLM-KEY-SECRET-000"), env);
+        assertFalse(env.contains("OPENAI_API_KEY"), env);
+        assertFalse(file("calls.log").contains("LLM-KEY-SECRET-000"), "LLM key on a command line");
+        assertFalse(JenkinsRule.getLog(run).contains("LLM-KEY-SECRET-000"));
     }
 
     @Test
@@ -364,7 +384,10 @@ class DastScanBuilderTest {
                         + "}", true));
         WorkflowRun run = j.buildAndAssertSuccess(p);
         j.assertLogContains("Result          PASS", run);
-        assertTrue(file("calls.log").contains("remote-dast-scan --env 6d94542c-209e-4d50-8b07-c1679b00f843 --target-url https://t.example.com"), file("calls.log"));
+        String calls = file("calls.log");
+        assertTrue(calls.contains("login --env-id 6d94542c-209e-4d50-8b07-c1679b00f843"), calls);
+        assertTrue(calls.contains("remote-scan --target-url https://t.example.com --non-interactive"), calls);
+        assertTrue(calls.contains("--run-on cloud"), calls);
         assertFalse(file("calls.log").contains("--runner-group"), "runner group only applies on-prem");
         assertFalse(JenkinsRule.getLog(run).contains(LEVO_KEY));
     }

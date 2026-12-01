@@ -36,7 +36,7 @@ import net.sf.json.JSONObject;
 
 /**
  * A Levo DAST report as written by {@code shadownet scan --output json} (agent mode) or
- * {@code levo remote-dast-scan --output-file} (Levo-hosted mode). Both share this shape:
+ * {@code shadownet remote-scan --output-file} (Levo-hosted mode). Both share this shape:
  * <pre>{"scan_id": "...", "target_url": "...", "findings": {"total": N, "by_severity": {"critical": n, ...}},
  *  "findings_details": [{"name", "severity", "category", "url", "method", "parameter", "cwe_id", ...}]}</pre>
  */

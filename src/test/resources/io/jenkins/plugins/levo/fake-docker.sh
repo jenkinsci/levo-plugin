@@ -14,13 +14,12 @@ case "$sub" in
   *) echo "fake docker: unsupported $sub" >&2; exit 2;;
 esac
 
-reports=""; levo_reports=""; forwarded=(); image_idx=-1; args=("$@")
+reports=""; forwarded=(); image_idx=-1; args=("$@")
 for ((i=0; i<${#args[@]}; i++)); do
   a="${args[$i]}"
   if [[ "$a" == "-v" ]]; then
     m="${args[$((i+1))]}"; host="${m%%:*}"; rest="${m#*:}"; cont="${rest%%:*}"
     [[ "$cont" == "/app/reports" ]] && reports="$host"
-    [[ "$cont" == "/home/levo/reports" ]] && levo_reports="$host"
   elif [[ "$a" == "-e" ]]; then
     e="${args[$((i+1))]}"; [[ "$e" != *=* ]] && forwarded+=("$e")
   elif [[ "$a" == levoai/* && $image_idx -lt 0 ]]; then
@@ -38,9 +37,9 @@ case "$cmd" in
     s="$(get SCAN_SLEEP)"; [[ -n "$s" ]] && sleep "$s"
     r="$(get SCAN_REPORT)"; [[ -n "$r" && "$r" != none ]] && cp "$r" "$reports/scan-report.json"
     exit "$(code SCAN_EXIT)";;
-  remote-dast-scan)
-    echo "fake remote-dast-scan"
-    r="$(get REMOTE_REPORT)"; [[ -n "$r" && "$r" != none ]] && cp "$r" "$levo_reports/levo-dast-report.json"
+  remote-scan)
+    echo "fake remote-scan"
+    r="$(get REMOTE_REPORT)"; [[ -n "$r" && "$r" != none ]] && cp "$r" "$reports/scan-report.json"
     exit "$(code REMOTE_EXIT)";;
   *) echo "fake docker: unknown command $cmd" >&2; exit 2;;
 esac

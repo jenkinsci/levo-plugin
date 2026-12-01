@@ -71,6 +71,57 @@ class ShadownetDockerToolTest {
     }
 
     @Test
+    void remoteScanCommandShape() {
+        Map<String, String> secrets = ShadownetDockerTool.secrets();
+        secrets.put("LEVOAI_AUTH_KEY", "super-secret-key");
+        secrets.put("LEVOAI_LLM_API_KEY", "llm-secret");
+        List<String> names = ShadownetDockerTool.presentNames(secrets);
+        assertEquals(List.of("LEVOAI_AUTH_KEY", "LEVOAI_LLM_API_KEY"), names);
+
+        ArgumentListBuilder a = ShadownetDockerTool.dockerRun("docker", "/ws@tmp/levo-dast-1", "/ws/levo-dast-reports",
+                "1000:1000", "levo-dast-job-remote-1", "/ws/.levo/levo-dast.yml", names);
+        String image = ShadownetDockerTool.image(null);
+        a.add(image);
+        ShadownetDockerTool.RemoteScanOptions o = new ShadownetDockerTool.RemoteScanOptions();
+        o.targetUrl = "https://t.example.com";
+        o.hasConfigFile = true;
+        o.authStrategy = " form ";
+        o.loginUrl = "https://t.example.com/login";
+        o.scanDepth = "thorough";
+        o.scanTimeoutSeconds = 1200;
+        o.scanName = "Jenkins job #1";
+        o.runOn = "on-prem";
+        o.runnerGroup = "dc-1";
+        o.timeoutSeconds = 3000;
+        o.queueTimeoutSeconds = 900;
+        ShadownetDockerTool.addRemoteScanArgs(a, o);
+        List<String> argv = a.toList();
+        assertEquals(List.of("remote-scan", "--target-url", "https://t.example.com", "--config", "/app/levo-dast.yml",
+                        "--non-interactive", "--auth-strategy", "form", "--login-url", "https://t.example.com/login",
+                        "--scan-depth", "thorough", "--scan-timeout", "1200", "--scan-name", "Jenkins job #1",
+                        "--run-on", "on-prem", "--runner-group", "dc-1", "--timeout", "3000", "--queue-timeout", "900",
+                        "--fail-severity", "none", "--output-file", "/app/reports/scan-report.json"),
+                argv.subList(argv.indexOf(image) + 1, argv.size()));
+        String cmd = a.toString();
+        assertTrue(cmd.contains("-v /ws/.levo/levo-dast.yml:/app/levo-dast.yml:ro"), cmd);
+        assertTrue(cmd.contains("-e LEVOAI_LLM_API_KEY "), "forwarded by name: " + cmd);
+        assertFalse(cmd.contains("super-secret-key"));
+        assertFalse(cmd.contains("llm-secret"));
+
+        ArgumentListBuilder cloud = new ArgumentListBuilder();
+        ShadownetDockerTool.RemoteScanOptions c = new ShadownetDockerTool.RemoteScanOptions();
+        c.targetUrl = "https://t.example.com";
+        c.runOn = "cloud";
+        c.runnerGroup = "ignored";
+        c.timeoutSeconds = 3600;
+        c.queueTimeoutSeconds = 600;
+        ShadownetDockerTool.addRemoteScanArgs(cloud, c);
+        assertEquals("remote-scan --target-url https://t.example.com --non-interactive --scan-depth smart --run-on cloud "
+                + "--timeout 3600 --queue-timeout 600 --fail-severity none --output-file /app/reports/scan-report.json",
+                cloud.toString());
+    }
+
+    @Test
     void loginArgs() {
         ArgumentListBuilder a = new ArgumentListBuilder();
         ShadownetDockerTool.addLoginArgs(a, null, "staging");
