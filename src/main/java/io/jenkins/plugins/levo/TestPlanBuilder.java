@@ -792,39 +792,54 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
                 environmentFileContent = secretCredentials.getSecret().getPlainText();
             }
         }
-        // Login is required for authentication
-        LevoDockerTool.runLevoLogin(run, launcher, env, getPath(launcher, workspace), credentials.getAuthorizationKey(), credentials.getOrganizationId(), credentials.getBaseUrl());
-        
         // Determine execution mode - default to appName
         String mode = executionMode != null && !executionMode.isEmpty() ? executionMode : "appName";
-        int exitCode;
-        
-        if ("remoteTestRun".equals(mode)) {
-            // Mode 3: Remote Test Run - uses levo remote-test-run command
-            exitCode = LevoDockerTool.runLevoRemoteTestRun(
-                run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace),
-                getAppName(), getEnvironment(), getCategories(), httpMethods, excludeMethods,
-                endpointPattern, excludeEndpointPattern, testUsers, targetUrl,
-                this.dataSource, this.runOn,
-                failSeverity, failScope, failThreshold,
-                credentials.getAuthorizationKey(), credentials.getOrganizationId(), credentials.getBaseUrl()
-            );
-        } else if ("appName".equals(mode)) {
-            // Mode 2: Application Name (Local run) - uses levo test --app-name command
-            // Note: testUsers is not passed since levo test --app-name doesn't support it yet
-            // Validate that target URL is provided
+        // Validate before logging in, so a configuration error never leaves a stored login behind.
+        if ("appName".equals(mode)) {
             String target = getTarget();
             if (target == null || target.trim().isEmpty()) {
-                throw new IllegalArgumentException("Target URL is required when using Application Name mode");
+                throw new AbortException("Target URL is required when using Application Name mode");
             }
-            exitCode = LevoDockerTool.runLevoTestPlan(run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace), 
-                target, null, getAppName(), getEnvironment(), getCategories(), this.appNameDataSource, null, environmentFileContent, 
-                getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
-        } else {
-            // Mode 1: Test Plan LRN - uses levo test --test-plan command
-            exitCode = LevoDockerTool.runLevoTestPlan(run, launcher, env, run.getEnvironment(listener), getPath(launcher, workspace), 
-                getTarget(), testPlan, null, null, null, null, null, environmentFileContent, 
-                getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
+        }
+
+        String workdir = getPath(launcher, workspace);
+        int exitCode;
+        // runLevoTestPlan / runLevoRemoteTestRun clean up in their own finally; until one of them starts, this does.
+        boolean runStarted = false;
+        try {
+            // Login is required for authentication
+            LevoDockerTool.runLevoLogin(run, launcher, env, workdir, credentials.getAuthorizationKey(), credentials.getOrganizationId(), credentials.getBaseUrl());
+            EnvVars buildEnv = run.getEnvironment(listener);
+
+            if ("remoteTestRun".equals(mode)) {
+                // Mode 3: Remote Test Run - uses levo remote-test-run command
+                runStarted = true;
+                exitCode = LevoDockerTool.runLevoRemoteTestRun(
+                    run, launcher, env, buildEnv, workdir,
+                    getAppName(), getEnvironment(), getCategories(), httpMethods, excludeMethods,
+                    endpointPattern, excludeEndpointPattern, testUsers, targetUrl,
+                    this.dataSource, this.runOn,
+                    failSeverity, failScope, failThreshold,
+                    credentials.getAuthorizationKey(), credentials.getOrganizationId(), credentials.getBaseUrl()
+                );
+            } else if ("appName".equals(mode)) {
+                // Mode 2: Application Name (Local run) - uses levo test --app-name command
+                // Note: testUsers is not passed since levo test --app-name doesn't support it yet
+                runStarted = true;
+                exitCode = LevoDockerTool.runLevoTestPlan(run, launcher, env, buildEnv, workdir,
+                    getTarget(), null, getAppName(), getEnvironment(), getCategories(), this.appNameDataSource, null, environmentFileContent,
+                    getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
+            } else {
+                // Mode 1: Test Plan LRN - uses levo test --test-plan command
+                runStarted = true;
+                exitCode = LevoDockerTool.runLevoTestPlan(run, launcher, env, buildEnv, workdir,
+                    getTarget(), testPlan, null, null, null, null, null, environmentFileContent,
+                    getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
+            }
+        } finally {
+            if (!runStarted) {
+                LevoDockerTool.afterRunCleanUp(run, launcher, env, workdir, credentials.getBaseUrl(), listener);
+            }
         }
         if (exitCode != 0) {
             String message = "Levo CLI exited with code " + exitCode + " - see the log above. " + exitCodeHint(mode);

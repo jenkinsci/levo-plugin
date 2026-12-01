@@ -17,8 +17,16 @@
 package io.jenkins.plugins.levo.helpers;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -36,7 +44,9 @@ import hudson.model.Node;
 import hudson.model.Run;
 import hudson.model.TaskListener;
 import hudson.util.ArgumentListBuilder;
+import hudson.remoting.VirtualChannel;
 import hudson.util.Secret;
+import jenkins.MasterToSlaveFileCallable;
 
 public class LevoDockerTool {
     public static final int CLIENT_TIMEOUT = 1800;
@@ -244,15 +254,52 @@ public class LevoDockerTool {
     }
 
     /**
-     * Writes secret content to {@code file} with owner-only permissions (0600). The file is created empty and
-     * restricted before the content is written, so the secret is never readable by other users on the agent.
+     * Writes secret content to {@code file} on the agent, owner-only (0600) on POSIX agents. Whatever is at the path
+     * is removed first without following it, and the file is then created exclusively: an {@code environment.yaml}
+     * symlink committed to the checked-out repository can neither redirect the secret elsewhere nor survive cleanup.
      */
     static void writeSecretFile(FilePath file, String content) throws IOException, InterruptedException {
-        file.write("", StandardCharsets.UTF_8.name());
-        file.chmod(0600);
-        file.write(content, StandardCharsets.UTF_8.name());
-        // write() may have recreated the file on some platforms; enforce the mode again.
-        file.chmod(0600);
+        file.act(new WriteSecretFile(content));
+    }
+
+    /** Deletes {@code file} if present; a symlink is removed itself, never its target. */
+    static void deleteNoFollow(FilePath file) throws IOException, InterruptedException {
+        file.act(new DeleteNoFollow());
+    }
+
+    private static final class WriteSecretFile extends MasterToSlaveFileCallable<Void> {
+        private static final long serialVersionUID = 1L;
+        private final String content;
+
+        WriteSecretFile(String content) {
+            this.content = content;
+        }
+
+        @Override
+        public Void invoke(File f, VirtualChannel channel) throws IOException {
+            Path path = f.toPath();
+            Files.deleteIfExists(path);
+            if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+                Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            } else {
+                Files.createFile(path);
+            }
+            try (OutputStream out = Files.newOutputStream(path, LinkOption.NOFOLLOW_LINKS, StandardOpenOption.WRITE,
+                    StandardOpenOption.TRUNCATE_EXISTING)) {
+                out.write(content.getBytes(StandardCharsets.UTF_8));
+            }
+            return null;
+        }
+    }
+
+    private static final class DeleteNoFollow extends MasterToSlaveFileCallable<Void> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public Void invoke(File f, VirtualChannel channel) throws IOException {
+            Files.deleteIfExists(f.toPath());
+            return null;
+        }
     }
 
     /** @return the Levo CLI exit code; non-zero means the run failed (including the configured failure criteria). */
@@ -398,12 +445,13 @@ public class LevoDockerTool {
         }
     }
 
-    private static void afterRunCleanUp(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, String workdir, @Nullable String baseUrl, TaskListener listener) throws IOException, InterruptedException {
-        // Clean up environment file (on the agent)
-        FilePath envFile = new FilePath(launcher.getChannel(), workdir).child(ENV_FILE_NAME);
-        if (envFile.exists()) {
-            envFile.delete();
-        }
+    /**
+     * Removes the environment file and logs the CLI out. {@link #runLevoTestPlan} and {@link #runLevoRemoteTestRun}
+     * call it themselves; a caller that fails after {@link #runLevoLogin} but before either of them must call it.
+     */
+    public static void afterRunCleanUp(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, String workdir, @Nullable String baseUrl, TaskListener listener) throws IOException, InterruptedException {
+        // exists() follows symlinks, so a dangling one would be skipped; delete without following instead.
+        deleteNoFollow(new FilePath(launcher.getChannel(), workdir).child(ENV_FILE_NAME));
         
         // Clean up credentials using levo logout command
         try {

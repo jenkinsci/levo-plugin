@@ -64,8 +64,10 @@ class TestPlanBuilderTest {
                 "printf '%s\\n' \"$*\" >> \"$D/calls.log\"",
                 "ws=''",
                 "for a in \"$@\"; do case \"$a\" in *:/home/levo/work:rw) ws=\"${a%%:/home/levo/work:rw}\";; esac; done",
+                "for a in \"$@\"; do case \"$a\" in login) exit \"$(cat \"$D/loginexit\" 2>/dev/null || echo 0)\";; esac; done",
                 "for a in \"$@\"; do case \"$a\" in test|remote-test-run)",
-                "  if [ -f \"$ws/environment.yaml\" ]; then stat -c %a \"$ws/environment.yaml\" > \"$D/envperm\"; fi",
+                "  f=\"$ws/environment.yaml\"",
+                "  if [ -f \"$f\" ]; then { stat -c %a \"$f\" 2>/dev/null || stat -f %Lp \"$f\"; } > \"$D/envperm\"; fi",
                 "  echo 'fake levo running'",
                 "  exit \"$(cat \"$D/exitcode\" 2>/dev/null || echo 0)\";;",
                 "esac; done",
@@ -201,6 +203,65 @@ class TestPlanBuilderTest {
         File envFile = new File(b.getWorkspace().getRemote(), "environment.yaml");
         assertFalse(envFile.exists(), "environment file must be deleted after the run, even on failure");
         j.assertLogNotContains("env-file-secret-456", b);
+    }
+
+    @Test
+    void symlinkedEnvironmentFileInTheWorkspaceIsReplacedNotFollowed(JenkinsRule j) throws Exception {
+        addLevoCredentials();
+        SystemCredentialsProvider.getInstance().getCredentials().add(new StringCredentialsImpl(
+                CredentialsScope.GLOBAL, "env", "env", Secret.fromString(ENV_SECRET)));
+        exitCode(0);
+        FreeStyleProject p = j.createFreeStyleProject();
+        TestPlanBuilder step = testPlanStep();
+        step.setSecretEnvironmentId("env");
+        p.getBuildersList().add(step);
+        // As if the checked-out repository committed environment.yaml as a symlink to a file outside the workspace.
+        Path outside = tmp.resolve("outside.txt");
+        Files.writeString(outside, "original", StandardCharsets.UTF_8);
+        Path ws = Path.of(j.jenkins.getWorkspaceFor(p).getRemote());
+        Files.createDirectories(ws);
+        Files.createSymbolicLink(ws.resolve("environment.yaml"), outside);
+
+        j.buildAndAssertSuccess(p);
+        assertEquals("original", Files.readString(outside, StandardCharsets.UTF_8), "the secret must not be written through the link");
+        assertEquals("600", Files.readString(tmp.resolve("envperm"), StandardCharsets.UTF_8).trim());
+        assertFalse(Files.exists(ws.resolve("environment.yaml"), java.nio.file.LinkOption.NOFOLLOW_LINKS),
+                "neither the secret file nor the link may survive the run");
+    }
+
+    @Test
+    void failedLoginStillLogsOutAndRemovesTheEnvironmentFile(JenkinsRule j) throws Exception {
+        addLevoCredentials();
+        Files.writeString(tmp.resolve("loginexit"), "1", StandardCharsets.UTF_8);
+        FreeStyleProject p = j.createFreeStyleProject();
+        p.getBuildersList().add(testPlanStep());
+        j.buildAndAssertStatus(Result.FAILURE, p);
+        List<String> calls = calls();
+        int login = -1;
+        for (int i = 0; i < calls.size(); i++) {
+            if (calls.get(i).contains(" login ")) {
+                login = i;
+            }
+        }
+        assertTrue(login >= 0, "login must have been attempted");
+        assertTrue(calls.subList(login + 1, calls.size()).stream().anyMatch(c -> c.endsWith(" logout")),
+                "cleanup (logout) must run after a failure between login and the run: " + calls);
+        assertFalse(calls.stream().anyMatch(c -> c.contains(" test ")), "the run must not start after a failed login");
+    }
+
+    @Test
+    void appNameModeWithoutTargetFailsBeforeLoggingIn(JenkinsRule j) throws Exception {
+        addLevoCredentials();
+        FreeStyleProject p = j.createFreeStyleProject();
+        TestPlanBuilder step = new TestPlanBuilder();
+        step.setLevoCredentialsId("levo");
+        step.setExecutionMode("appName");
+        step.setAppName("app");
+        step.setEnvironment("staging");
+        p.getBuildersList().add(step);
+        FreeStyleBuild b = j.buildAndAssertStatus(Result.FAILURE, p);
+        j.assertLogContains("Target URL is required when using Application Name mode", b);
+        assertFalse(calls().stream().anyMatch(c -> c.contains(" login ")), "no login for a configuration error");
     }
 
     /** Points every {@code docker} invocation of the build at the fake script. */
