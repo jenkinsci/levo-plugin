@@ -1,0 +1,109 @@
+<?jelly escape-by-default='true'?>
+<!--
+  ~ Copyright 2026 Levo Inc
+  ~
+  ~    Licensed under the Apache License, Version 2.0 (the "License");
+  ~    you may not use this file except in compliance with the License.
+  ~    You may obtain a copy of the License at
+  ~
+  ~        http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~    Unless required by applicable law or agreed to in writing, software
+  ~    distributed under the License is distributed on an "AS IS" BASIS,
+  ~    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  ~    See the License for the specific language governing permissions and
+  ~    limitations under the License.
+  -->
+<j:jelly xmlns:j="jelly:core" xmlns:f="/lib/form" xmlns:c="/lib/credentials">
+    <f:entry field="levoCredentialsId" title="${%Levo Credential}">
+        <c:select/>
+    </f:entry>
+
+    <f:entry title="${%Environment}" field="environment">
+        <f:textbox/>
+    </f:entry>
+
+    <f:entry title="${%Target URL}" field="targetUrl">
+        <f:textbox/>
+    </f:entry>
+    <f:entry title="${%Config file}" field="configFile">
+        <f:textbox/>
+    </f:entry>
+
+    <f:radioBlock name="executionMode" value="agent" inline="true" title="${%Run on this agent - Docker}"
+                  checked="${instance == null || instance.executionMode == null || instance.executionMode == 'agent'}">
+        <f:description>${%The scanner runs in Docker on the agent that runs this build.}</f:description>
+    </f:radioBlock>
+
+    <f:radioBlock name="executionMode" value="levo" inline="true" title="${%Run on Levo - cloud or on-prem DAST runner}"
+                  checked="${instance.executionMode == 'levo'}">
+        <f:description>Levo runs the scan (shadownet remote-scan) and this step waits for the result.</f:description>
+        <f:radioBlock name="runOn" value="cloud" inline="true" title="${%Levo Cloud}"
+                      checked="${instance == null || instance.runOn == null || instance.runOn == 'cloud'}">
+        </f:radioBlock>
+        <f:radioBlock name="runOn" value="on-prem" inline="true" title="${%On-prem DAST runner}"
+                      checked="${instance.runOn == 'on-prem'}">
+            <f:entry title="${%Runner group}" field="runnerGroup">
+                <f:textbox/>
+            </f:entry>
+        </f:radioBlock>
+        <f:entry title="${%Queue timeout, seconds}" field="queueTimeoutSeconds">
+            <f:number default="900" min="60"/>
+        </f:entry>
+    </f:radioBlock>
+
+    <f:entry title="${%Scan name}" field="scanName">
+        <f:textbox/>
+    </f:entry>
+
+    <f:section title="${%Target authentication}">
+        <f:entry title="${%Authentication}" field="authStrategy">
+            <f:select default="none"/>
+        </f:entry>
+        <f:entry title="${%Login URL}" field="loginUrl">
+            <f:textbox/>
+        </f:entry>
+        <f:entry title="${%Login credentials}" field="targetCredentialsId">
+            <c:select/>
+        </f:entry>
+        <f:entry title="${%Bearer token}" field="tokenCredentialsId">
+            <c:select/>
+        </f:entry>
+    </f:section>
+
+    <f:section title="${%Scan and pass/fail}">
+        <f:entry title="${%Scan depth}" field="scanDepth">
+            <f:select default="smart"/>
+        </f:entry>
+        <f:entry title="${%Timeout, seconds}" field="timeoutSeconds">
+            <f:number default="1800" min="60"/>
+        </f:entry>
+        <f:entry title="${%Fail on severity}" field="failSeverity">
+            <f:select default="critical"/>
+        </f:entry>
+        <f:entry title="${%When the threshold is crossed}" field="failResult">
+            <f:select default="FAILURE"/>
+        </f:entry>
+    </f:section>
+
+    <f:advanced>
+        <f:entry title="${%Scanner image tag}" field="imageTag">
+            <f:textbox default="stable"/>
+        </f:entry>
+        <f:entry title="${%Satellite URL}" field="satelliteUrl">
+            <f:textbox/>
+        </f:entry>
+        <f:entry title="${%LLM provider}" field="llmProvider">
+            <f:select/>
+        </f:entry>
+        <f:entry title="${%LLM API key}" field="llmCredentialsId">
+            <c:select/>
+        </f:entry>
+        <f:entry title="${%Docker tool}" field="dockerToolName">
+            <f:textbox/>
+        </f:entry>
+        <f:entry title="Extra CLI arguments (agent mode only)" field="extraArgs">
+            <f:textbox/>
+        </f:entry>
+    </f:advanced>
+</j:jelly>

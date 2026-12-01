@@ -1,0 +1,6 @@
+<div>
+  <p>Scans a web application with Levo DAST, sends the findings to Levo and passes or fails the build on a severity threshold.</p>
+  <p>Writes <code>levo-dast-reports/scan-report.json</code> and <code>levo-dast-reports/junit.xml</code>. Publish the JUnit file
+  (<code>junit 'levo-dast-reports/junit.xml'</code>) to see findings in the Test Result view.</p>
+  <p>Both modes need Docker on a Linux agent and use the <code>levoai/levoai-shadownet</code> image. <b>Run on this agent</b> runs the scanner here (<code>shadownet scan</code>). <b>Run on Levo</b> scans the same Target URL from Levo Cloud or your on-prem DAST runner (<code>shadownet remote-scan</code>) and waits for the result.</p>
+</div>

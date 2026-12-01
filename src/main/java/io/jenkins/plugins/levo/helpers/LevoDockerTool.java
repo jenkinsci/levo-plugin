@@ -174,7 +174,7 @@ public class LevoDockerTool {
         // toString() renders masked arguments (the authorization key) as ******
         launcher.getListener().getLogger().println("Starting launch for: " + argb.toString());
         Launcher.ProcStarter procStarter = launcher.launch();
-        int exitCode = procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
+        int exitCode = runMasked(procStarter.quiet(false).cmds(argb).envs(launchEnv), launcher.getListener(), authorizationKey);
         
         if (exitCode != 0) {
             throw new IOException("Levo login failed with exit code: " + exitCode + ". Please verify your API key and organization ID are correct.");
@@ -254,6 +254,22 @@ public class LevoDockerTool {
     }
 
     /**
+     * Runs the CLI with stdout and stderr in the build log, the given secret masked in both (the CLI could echo
+     * it, e.g. in an error message).
+     */
+    private static int runMasked(Launcher.ProcStarter procStarter, TaskListener listener, Secret secret) throws IOException, InterruptedException {
+        java.util.List<String> values = secret == null ? java.util.List.of() : java.util.List.of(secret.getPlainText());
+        SecretMaskingOutputStream out = new SecretMaskingOutputStream(listener.getLogger(), values);
+        SecretMaskingOutputStream err = new SecretMaskingOutputStream(listener.getLogger(), values);
+        try {
+            return procStarter.stdout(out).stderr(err).start().joinWithTimeout((long) CLIENT_TIMEOUT, TimeUnit.SECONDS, listener);
+        } finally {
+            out.flushLine();
+            err.flushLine();
+        }
+    }
+
+    /**
      * Writes secret content to {@code file} on the agent, owner-only (0600) on POSIX agents. Whatever is at the path
      * is removed first without following it, and the file is then created exclusively: an {@code environment.yaml}
      * symlink committed to the checked-out repository can neither redirect the secret elsewhere nor survive cleanup.
@@ -319,7 +335,7 @@ public class LevoDockerTool {
             // toString() renders masked arguments (the authorization key) as ******
             launcher.getListener().getLogger().println("Starting remote test run: " + argb.toString());
             Launcher.ProcStarter procStarter = launcher.launch();
-            return procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
+            return runMasked(procStarter.quiet(false).cmds(argb).envs(launchEnv), launcher.getListener(), authorizationKey);
         } finally {
             // Always clean up credentials after run
             afterRunCleanUp(run, launcher, launchEnv, workdir, baseUrl, launcher.getListener());
