@@ -155,11 +155,14 @@ public class LevoDockerTool {
         runDockerPull(run, launcher, launchEnv);
         
         ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, null, workdir, baseUrl);
+        // The key stays on argv (masked in the log): the released Levo CLI's login command only accepts it via
+        // -k/--key and has no environment-variable fallback.
         argb.add("login", "-k");
         argb.addMasked(authorizationKey);
         argb.add("-o", organizationId);
 
-        launcher.getListener().getLogger().println("Starting launch for: docker run ... login -k ****** -o " + organizationId);
+        // toString() renders masked arguments (the authorization key) as ******
+        launcher.getListener().getLogger().println("Starting launch for: " + argb.toString());
         Launcher.ProcStarter procStarter = launcher.launch();
         int exitCode = procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
         
@@ -168,92 +171,88 @@ public class LevoDockerTool {
         }
     }
 
-    public static int runLevoConformanceTest(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir, String target, String schema) throws IOException, InterruptedException {
-        ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, buildEnv, workdir, null);
-
-        argb.add("test-conformance", "--target-url", target, "--schema", schema);
-
-        launcher.getListener().getLogger().println("Starting launch for: " + argb.toString());
-        Launcher.ProcStarter procStarter = launcher.launch();
+    /** @return the Levo CLI exit code; non-zero means the run failed (including the configured failure criteria). */
+    public static int runLevoTestPlan(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir, String target, String testPlan, @Nullable String appName, @Nullable String env, @Nullable String categories, @Nullable String dataSource, @Nullable String testUsers, @Nullable String environment, Boolean generateJUnitReports, String extraCLIArgs, @Nullable String organizationId, @Nullable String baseUrl) throws IOException, InterruptedException {
+        // Everything after login runs inside try/finally so the credentials and the environment file
+        // (which holds secrets) are always removed, even when the pull, argument validation or the write fails.
         try {
-            int exitCode = procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
-            afterRunCleanUp(run, launcher, launchEnv, workdir, null, launcher.getListener());
-            return exitCode;
-        } catch (InterruptedException e) {
-            // Job aborted
-            afterRunCleanUp(run, launcher, launchEnv, workdir, null, launcher.getListener());
-            throw e;
+            runDockerPull(run, launcher, launchEnv);
+            ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, buildEnv, workdir, baseUrl);
+
+            argb.add("test");
+            
+            // Add organization ID as CLI flag (required for backend to propagate OrganizationId header)
+            if (organizationId != null && !organizationId.trim().isEmpty()) {
+                argb.add("--organization", organizationId);
+            }
+            
+            // Support app-name mode (mutually exclusive with test-plan)
+            if (appName != null && !appName.trim().isEmpty()) {
+                if (testPlan != null && !testPlan.trim().isEmpty()) {
+                    throw new IllegalArgumentException("--app-name cannot be used with --test-plan");
+                }
+                argb.add("--app-name", appName);
+                if (env == null || env.trim().isEmpty()) {
+                    throw new IllegalArgumentException("--env is required when using --app-name");
+                }
+                argb.add("--env", env);
+                if (categories != null && !categories.trim().isEmpty()) {
+                    argb.add("--categories", categories);
+                }
+                // Add data-source if provided (optional, default is "Test User Data")
+                if (dataSource != null && !dataSource.trim().isEmpty()) {
+                    argb.add("--data-source", dataSource);
+                }
+                // Add test-users if provided (only used with "Test User Data" data source)
+                if (testUsers != null && !testUsers.trim().isEmpty()) {
+                    argb.add("--test-users", testUsers);
+                }
+            } else if (testPlan != null && !testPlan.trim().isEmpty()) {
+                // Use existing test-plan mode
+                argb.add("--test-plan", testPlan);
+            } else {
+                throw new IllegalArgumentException("One of --test-plan or --app-name must be provided");
+            }
+            
+            // Target URL is optional when using --app-name (will use default from app config if available)
+            // But still required for --test-plan mode
+            if (target != null && !target.trim().isEmpty()) {
+                argb.add("--target-url", target);
+            } else if (testPlan != null && !testPlan.trim().isEmpty()) {
+                // Target URL is required for test-plan mode
+                throw new IllegalArgumentException("--target-url is required when using --test-plan");
+            }
+            
+            if (generateJUnitReports != null && generateJUnitReports) {
+                argb.add("--export-junit-xml=/home/levo/reports/junit.xml");
+            }
+            if (environment != null) {
+                // Written on the agent (the workspace is mounted into the container), not on the controller.
+                writeSecretFile(new FilePath(launcher.getChannel(), workdir).child(ENV_FILE_NAME), environment);
+                argb.add("--env-file", ENV_FILE_NAME);
+            }
+            if (extraCLIArgs != null && !extraCLIArgs.isEmpty()) {
+                argb.addTokenized(extraCLIArgs);
+            }
+            launcher.getListener().getLogger().println("Starting launch for: " + argb.toString());
+            Launcher.ProcStarter procStarter = launcher.launch();
+            return procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
+        } finally {
+            // Always clean up credentials and the environment file after run
+            afterRunCleanUp(run, launcher, launchEnv, workdir, baseUrl, launcher.getListener());
         }
     }
 
-    /** @return the Levo CLI exit code; non-zero means the run failed (including the configured failure criteria). */
-    public static int runLevoTestPlan(@NonNull Run run, @NonNull Launcher launcher, @NonNull EnvVars launchEnv, @Nullable EnvVars buildEnv, String workdir, String target, String testPlan, @Nullable String appName, @Nullable String env, @Nullable String categories, @Nullable String dataSource, @Nullable String testUsers, @Nullable String environment, Boolean generateJUnitReports, String extraCLIArgs, @Nullable String organizationId, @Nullable String baseUrl) throws IOException, InterruptedException {
-        runDockerPull(run, launcher, launchEnv);
-        ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, buildEnv, workdir, baseUrl);
-
-        argb.add("test");
-        
-        // Add organization ID as CLI flag (required for backend to propagate OrganizationId header)
-        if (organizationId != null && !organizationId.trim().isEmpty()) {
-            argb.add("--organization", organizationId);
-        }
-        
-        // Support app-name mode (mutually exclusive with test-plan)
-        if (appName != null && !appName.trim().isEmpty()) {
-            if (testPlan != null && !testPlan.trim().isEmpty()) {
-                throw new IllegalArgumentException("--app-name cannot be used with --test-plan");
-            }
-            argb.add("--app-name", appName);
-            if (env == null || env.trim().isEmpty()) {
-                throw new IllegalArgumentException("--env is required when using --app-name");
-            }
-            argb.add("--env", env);
-            if (categories != null && !categories.trim().isEmpty()) {
-                argb.add("--categories", categories);
-            }
-            // Add data-source if provided (optional, default is "Test User Data")
-            if (dataSource != null && !dataSource.trim().isEmpty()) {
-                argb.add("--data-source", dataSource);
-            }
-            // Add test-users if provided (only used with "Test User Data" data source)
-            if (testUsers != null && !testUsers.trim().isEmpty()) {
-                argb.add("--test-users", testUsers);
-            }
-        } else if (testPlan != null && !testPlan.trim().isEmpty()) {
-            // Use existing test-plan mode
-            argb.add("--test-plan", testPlan);
-        } else {
-            throw new IllegalArgumentException("One of --test-plan or --app-name must be provided");
-        }
-        
-        // Target URL is optional when using --app-name (will use default from app config if available)
-        // But still required for --test-plan mode
-        if (target != null && !target.trim().isEmpty()) {
-            argb.add("--target-url", target);
-        } else if (testPlan != null && !testPlan.trim().isEmpty()) {
-            // Target URL is required for test-plan mode
-            throw new IllegalArgumentException("--target-url is required when using --test-plan");
-        }
-        
-        if (generateJUnitReports != null && generateJUnitReports) {
-            argb.add("--export-junit-xml=/home/levo/reports/junit.xml");
-        }
-        if (environment != null) {
-            // Written on the agent (the workspace is mounted into the container), not on the controller.
-            new FilePath(launcher.getChannel(), workdir).child(ENV_FILE_NAME).write(environment, StandardCharsets.UTF_8.name());
-            argb.add("--env-file", ENV_FILE_NAME);
-        }
-        if (extraCLIArgs != null && !extraCLIArgs.isEmpty()) {
-            argb.addTokenized(extraCLIArgs);
-        }
-        launcher.getListener().getLogger().println("Starting launch for: " + argb.toString());
-        Launcher.ProcStarter procStarter = launcher.launch();
-        try {
-            return procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
-        } finally {
-            // Always clean up credentials after run
-            afterRunCleanUp(run, launcher, launchEnv, workdir, baseUrl, launcher.getListener());
-        }
+    /**
+     * Writes secret content to {@code file} with owner-only permissions (0600). The file is created empty and
+     * restricted before the content is written, so the secret is never readable by other users on the agent.
+     */
+    static void writeSecretFile(FilePath file, String content) throws IOException, InterruptedException {
+        file.write("", StandardCharsets.UTF_8.name());
+        file.chmod(0600);
+        file.write(content, StandardCharsets.UTF_8.name());
+        // write() may have recreated the file on some platforms; enforce the mode again.
+        file.chmod(0600);
     }
 
     /** @return the Levo CLI exit code; non-zero means the run failed (including the configured failure criteria). */
@@ -263,16 +262,16 @@ public class LevoDockerTool {
                                              String dataSource, String runOn,
                                              String failSeverity, String failScope, String failThreshold,
                                              Secret authorizationKey, String organizationId, @Nullable String baseUrl) throws IOException, InterruptedException {
-        runDockerPull(run, launcher, launchEnv);
-        ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, buildEnv, workdir, baseUrl);
-        addRemoteTestRunArgs(argb, appName, environment, categories, httpMethods, excludeMethods, endpointPattern,
-                excludeEndpointPattern, testUsers, targetUrl, dataSource, runOn, failSeverity, failScope, failThreshold,
-                authorizationKey, organizationId);
-
-        // toString() renders masked arguments (the authorization key) as ******
-        launcher.getListener().getLogger().println("Starting remote test run: " + argb.toString());
-        Launcher.ProcStarter procStarter = launcher.launch();
         try {
+            runDockerPull(run, launcher, launchEnv);
+            ArgumentListBuilder argb = buildLevoCommand(run, launcher, launchEnv, buildEnv, workdir, baseUrl);
+            addRemoteTestRunArgs(argb, appName, environment, categories, httpMethods, excludeMethods, endpointPattern,
+                    excludeEndpointPattern, testUsers, targetUrl, dataSource, runOn, failSeverity, failScope, failThreshold,
+                    authorizationKey, organizationId);
+
+            // toString() renders masked arguments (the authorization key) as ******
+            launcher.getListener().getLogger().println("Starting remote test run: " + argb.toString());
+            Launcher.ProcStarter procStarter = launcher.launch();
             return procStarter.quiet(false).cmds(argb).envs(launchEnv).stdout(launcher.getListener().getLogger()).stderr(launcher.getListener().getLogger()).start().joinWithTimeout((long)CLIENT_TIMEOUT, TimeUnit.SECONDS, launcher.getListener());
         } finally {
             // Always clean up credentials after run
@@ -352,7 +351,9 @@ public class LevoDockerTool {
             argb.add("--fail-threshold", failThreshold);
         }
         
-        // Authentication (required). The key is masked so it never reaches the build log.
+        // Authentication (required). The key is masked so it never reaches the build log. It is still on the
+        // docker client's argv: the released Levo CLI's remote-test-run (like login) has no environment-variable
+        // fallback for --key, so it cannot be passed by name with "-e" yet.
         argb.add("--key");
         argb.addMasked(authorizationKey);
         argb.add("--organization", organizationId);
