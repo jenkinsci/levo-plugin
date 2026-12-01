@@ -163,9 +163,19 @@ Behaviour:
 
 ## Behaviour of the Levo Test Plan step
 
-* The step fails the build when the Levo CLI exits non-zero (for example when tests fail the configured severity
-  threshold). In Remote Test Run mode set **Fail Severity** to `none` to only fail on run errors.
-* The authorization key is never printed in the console.
+> **Behaviour change:** earlier versions ignored the Levo CLI exit code, so builds stayed green even when tests
+> failed or the run errored. The step now **fails the build** when the Levo CLI exits non-zero, in all three
+> execution modes. To keep the old "don't fail the build" behaviour, untick **Fail build on Levo CLI error**
+> (Pipeline: `failBuildOnError: false`); a non-zero exit then marks the build **UNSTABLE** and the build continues.
+
+* A non-zero Levo CLI exit means test failures, findings that meet the configured failure criteria, or a run error.
+  In Remote Test Run mode set **Fail Severity** to `none` to only fail on run errors.
+* Missing Levo credentials, a missing environment secret and a failed `levo login` always fail the build.
+* The authorization key is never printed in the console. Note that the released Levo CLI only accepts the key as a
+  command-line argument (`levo login -k`, `remote-test-run --key`), so it is visible in the process list of the
+  agent that runs Docker while those commands run.
+* The environment file is written with owner-only permissions (`0600`) and deleted after every run, including
+  failed and aborted runs.
 * Mounted folders are created on the agent that runs Docker.
 
 ## LICENSE

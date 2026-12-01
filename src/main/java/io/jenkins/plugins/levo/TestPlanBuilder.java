@@ -104,6 +104,12 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
     private String failScope; // "none", "new", "any"
     private String failThreshold;
 
+    /**
+     * When true (the default, also for configurations saved before this option existed) a non-zero Levo CLI exit
+     * fails the build. When false it only marks the build UNSTABLE and the build continues.
+     */
+    private Boolean failBuildOnError;
+
     @DataBoundConstructor
     public TestPlanBuilder() {
         // Empty constructor - all fields set via @DataBoundSetter for flexibility
@@ -738,6 +744,15 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
         return failThreshold;
     }
 
+    public boolean isFailBuildOnError() {
+        return failBuildOnError == null || failBuildOnError;
+    }
+
+    @DataBoundSetter
+    public void setFailBuildOnError(boolean failBuildOnError) {
+        this.failBuildOnError = failBuildOnError;
+    }
+
     @Override
     public void perform(@NonNull Run<?, ?> run, @NonNull FilePath workspace, @NonNull EnvVars env, @NonNull Launcher launcher, @NonNull TaskListener listener) throws InterruptedException, IOException {
         LevoCLICredentials credentials = CredentialsProvider.findCredentialById(
@@ -747,8 +762,7 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
                 Lists.newArrayList()
         );
         if (credentials == null) {
-            listener.error("Levo Credentials not found");
-            return;
+            throw new AbortException("Levo Credentials not found: " + levoCredentialsId);
         }
         String environmentFileContent = null;
         // Resolve secret environment ID from list
@@ -768,9 +782,7 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
                         Lists.newArrayList()
                 );
                 if (secretFileCredentials == null) {
-                    listener.error("Defined Secret Environment not found: " + resolvedSecretEnvironmentId);
-                    run.setResult(Result.FAILURE);
-                    return;
+                    throw new AbortException("Defined Secret Environment not found: " + resolvedSecretEnvironmentId);
                 } else {
                     try (BufferedReader reader = new BufferedReader(new InputStreamReader(secretFileCredentials.getContent(), StandardCharsets.UTF_8))){
                         environmentFileContent = reader.lines().collect(Collectors.joining("\n"));
@@ -815,11 +827,21 @@ public class TestPlanBuilder extends Builder implements SimpleBuildStep {
                 getGenerateJunitReport(), getExtraCLIArgs(), credentials.getOrganizationId(), credentials.getBaseUrl());
         }
         if (exitCode != 0) {
-            // Previously the exit code was ignored, so failing tests never failed the build.
-            throw new AbortException("Levo CLI exited with code " + exitCode
-                    + " (test failures at or above the configured severity, or a run error) - see the log above. "
-                    + "In Remote Test Run mode, set 'Fail severity' to none to only fail on run errors.");
+            String message = "Levo CLI exited with code " + exitCode + " - see the log above. " + exitCodeHint(mode);
+            if (isFailBuildOnError()) {
+                throw new AbortException(message);
+            }
+            listener.error(message + " Marking the build UNSTABLE because 'Fail build on Levo CLI error' is off.");
+            run.setResult(Result.UNSTABLE);
         }
+    }
+
+    static String exitCodeHint(String mode) {
+        if ("remoteTestRun".equals(mode)) {
+            return "This happens on a run error or when findings meet the configured failure criteria; "
+                    + "set 'Fail severity' to none to only fail on run errors.";
+        }
+        return "This happens on test failures or a run error.";
     }
 
     private String getPath(Launcher launcher, FilePath filePath) throws IOException, InterruptedException {

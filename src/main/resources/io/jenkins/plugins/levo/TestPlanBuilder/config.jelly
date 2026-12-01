@@ -348,7 +348,12 @@
             </f:advanced>
         </f:section>
     </div>
-    
+
+    <!-- Applies to all execution modes -->
+    <f:entry title="${%Fail build on Levo CLI error}" field="failBuildOnError">
+        <f:checkbox default="true"/>
+    </f:entry>
+
     <script>
         <![CDATA[
         // Prevent form submission issues with disabled/hidden fields
