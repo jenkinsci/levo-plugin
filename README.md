@@ -155,7 +155,11 @@ Behaviour:
 
 * The step writes `levo-dast-reports/scan-report.json` and `levo-dast-reports/junit.xml` (one test case per finding;
   findings at or above the threshold fail) and prints a summary with a link to the scan in Levo.
-* No report (the scan did not run or crashed) fails the build. A partial report (for example after a timeout) is still evaluated.
+* A scan that does not complete fails the build: no report, a non-zero scanner exit, or a report whose status is
+  not `completed` (failed, stopped, cancelled, ...). The summary and JUnit report are still written. A scan that stops
+  at its own time budget (status `timeout`) marks the build UNSTABLE, or fails it if findings reach the threshold.
+* Each step invocation uses its own container names and temporary folder. Parallel scans in one workspace still share
+  `levo-dast-reports/`: run them in separate directories (`dir('a') { levoDastScan ... }`).
 * Secrets (Levo key, target password/token, LLM key) are passed to the containers as environment variables and never
   appear in the build log or on a command line.
 * Both modes use the same `shadownet login`, the same Config file format and the same report. **Extra CLI arguments**

@@ -25,6 +25,17 @@ class DastReportTest {
     }
 
     @Test
+    void statusIsParsed() {
+        assertTrue(DastReport.parse("{\"scan_id\":\"s\",\"status\":\"completed\"}").isCompleted());
+        assertTrue(DastReport.parse("{\"scan_id\":\"s\"}").isCompleted(), "no status: predates the field");
+        DastReport timeout = DastReport.parse("{\"scan_id\":\"s\",\"status\":\"TIMEOUT\"}");
+        assertTrue(timeout.isTimedOut());
+        assertEquals("timeout", timeout.getStatus());
+        DastReport failed = DastReport.parse("{\"scan_id\":\"s\",\"status\":\"failed\"}");
+        assertTrue(!failed.isCompleted() && !failed.isTimedOut());
+    }
+
+    @Test
     void parsesShadownetReport() throws Exception {
         DastReport r = DastReport.parse(fixture("report-mixed.json"));
         assertEquals("7f1c2a9e-0000-4000-8000-000000000001", r.getScanId());

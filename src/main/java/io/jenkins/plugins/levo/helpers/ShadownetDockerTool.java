@@ -16,14 +16,18 @@
 
 package io.jenkins.plugins.levo.helpers;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import org.jenkinsci.plugins.docker.commons.tools.DockerTool;
@@ -38,8 +42,10 @@ import hudson.model.Computer;
 import hudson.model.Node;
 import hudson.model.Run;
 import hudson.model.TaskListener;
+import hudson.remoting.VirtualChannel;
 import hudson.slaves.WorkspaceList;
 import hudson.util.ArgumentListBuilder;
+import jenkins.MasterToSlaveFileCallable;
 
 /**
  * Runs the Levo DAST CLI ({@code levoai/levoai-shadownet}) in Docker on the build agent: either
@@ -83,14 +89,17 @@ public final class ShadownetDockerTool {
     private ShadownetDockerTool() {
     }
 
-    /** Per-build folders on the agent. */
+    /** Folders on the agent for one step invocation, and the random id that names its folder and containers. */
     public static final class Dirs {
         public final FilePath home;
         public final FilePath reports;
+        /** Unique per step invocation: parallel steps, and builds of other jobs, never share a folder or container. */
+        public final String id;
 
-        Dirs(FilePath home, FilePath reports) {
+        Dirs(FilePath home, FilePath reports, String id) {
             this.home = home;
             this.reports = reports;
+            this.id = id;
         }
     }
 
@@ -131,24 +140,44 @@ public final class ShadownetDockerTool {
         if (tmp == null) {
             throw new AbortException("Cannot create a temporary folder next to the workspace " + workspace.getRemote());
         }
-        FilePath home = tmp.child("levo-dast-" + run.getNumber());
+        String id = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        FilePath home = tmp.child("levo-dast-" + run.getNumber() + "-" + id);
         home.deleteRecursive();
         home.child(".config").child("configstore").mkdirs();
         home.child(".shadownet").mkdirs();
         FilePath reports = workspace.child(REPORTS_DIR);
+        // A levo-dast-reports symlink committed to the repository would make deleteContents() empty its target and
+        // send the reports there: remove the link itself, never following it.
+        reports.act(new RemoveIfSymlink());
         // Never evaluate a report left over from a previous build.
         if (reports.exists()) {
             reports.deleteContents();
         }
         reports.mkdirs();
-        return new Dirs(home, reports);
+        return new Dirs(home, reports, id);
     }
 
-    /** Container name: unique per build, valid for Docker, at most 63 chars. */
+    private static final class RemoveIfSymlink extends MasterToSlaveFileCallable<Void> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public Void invoke(File f, VirtualChannel channel) throws IOException {
+            Path path = f.toPath();
+            if (Files.isSymbolicLink(path)) {
+                Files.delete(path);
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Container name: valid for Docker, at most 63 chars. The job name is only for humans reading {@code docker ps}
+     * (it is sanitized and may be cut); {@code id} is what makes the name unique.
+     */
     @NonNull
-    public static String containerName(@NonNull Run<?, ?> run, @NonNull String purpose) {
+    public static String containerName(@NonNull Run<?, ?> run, @NonNull String purpose, @NonNull String id) {
         String job = run.getParent().getFullName().replaceAll("[^a-zA-Z0-9_.-]", "-");
-        String suffix = "-" + purpose + "-" + run.getNumber();
+        String suffix = "-" + purpose + "-" + run.getNumber() + "-" + id;
         String base = "levo-dast-" + job;
         int max = 63 - suffix.length();
         if (base.length() > max) {

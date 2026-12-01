@@ -503,8 +503,19 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
         }
         String link = LevoUrls.scanLink(levo.getBaseUrl(), parsed.getScanId());
         int hits = parsed.countAtOrAbove(failSeverity);
+        // Findings from a scan that did not run to the end are a lower bound, never a pass. Any non-zero exit
+        // counts (including the plugin's own wait running out, and remote-scan codes not handled above), and so
+        // does any status other than completed - failed, stopped, cancelled, error or one this plugin does not know.
+        String incomplete = null;
+        if (timedOut) {
+            incomplete = "the scanner did not finish within the step's wait and was stopped";
+        } else if (exitCode != 0) {
+            incomplete = "the scanner exited with code " + exitCode;
+        } else if (!parsed.isCompleted() && !parsed.isTimedOut()) {
+            incomplete = "the scan ended with status '" + parsed.getStatus() + "'";
+        }
         reportsDir.child(ShadownetDockerTool.JUNIT_FILE).write(parsed.junitXml(failSeverity, link), StandardCharsets.UTF_8.name());
-        String outcome = hits == 0 ? "PASS" : failResult;
+        String outcome = incomplete != null ? "FAILURE" : hits == 0 ? "PASS" : failResult;
         log.println();
         log.print(parsed.summaryTable(link, failSeverity, outcome));
         log.println("[Levo DAST] Reports: " + report.getRemote() + " and "
@@ -513,18 +524,25 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
             log.println("[Levo DAST] WARNING: the report has no Levo scan ID, so findings were probably NOT sent to "
                     + "Levo. Check the environment and the login output above.");
         }
-        if (exitCode != 0) {
-            log.println("[Levo DAST] WARNING: the scanner exited with " + (timedOut ? "a timeout" : "code " + exitCode)
-                    + " but wrote a report; evaluating the (possibly partial) report.");
+        String hitsMessage = hits > 0 ? hits + " finding(s) at or above '" + failSeverity + "'" : null;
+        if (incomplete != null) {
+            throw new AbortException("[Levo DAST] The scan did not complete: " + incomplete
+                    + (hitsMessage != null ? "; " + hitsMessage + " so far" : "")
+                    + ". Its findings are incomplete - see the log above.");
         }
-        if (hits > 0) {
-            String msg = "[Levo DAST] " + hits + " finding(s) at or above '" + failSeverity + "'";
+        if (hitsMessage != null) {
+            String msg = "[Levo DAST] " + hitsMessage;
             if ("UNSTABLE".equals(failResult)) {
                 log.println(msg + " - marking the build UNSTABLE.");
                 run.setResult(Result.UNSTABLE);
             } else {
                 throw new AbortException(msg + ".");
             }
+        }
+        if (parsed.isTimedOut()) {
+            log.println("[Levo DAST] The scan stopped at its time budget, so its findings are incomplete - marking the "
+                    + "build UNSTABLE. Raise 'Timeout' to scan the whole application.");
+            run.setResult(Result.UNSTABLE);
         }
     }
 
@@ -569,7 +587,7 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
             java.util.List<String> names = ShadownetDockerTool.presentNames(secrets);
 
             // Login (key, org and base URL come from the forwarded environment).
-            String loginName = ShadownetDockerTool.containerName(run, "login");
+            String loginName = ShadownetDockerTool.containerName(run, "login", dirs.id);
             ArgumentListBuilder login = ShadownetDockerTool.dockerRun(ctx, dirs, uidGid, loginName, null, names);
             login.add(image);
             boolean envIsId = isUuid(expEnvironment);
@@ -598,7 +616,7 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
             o.llmProvider = llmProvider;
             o.hasConfigFile = config != null;
             o.extraArgs = extraArgs == null ? null : env.expand(extraArgs);
-            String scanName = ShadownetDockerTool.containerName(run, "scan");
+            String scanName = ShadownetDockerTool.containerName(run, "scan", dirs.id);
             ArgumentListBuilder scan = ShadownetDockerTool.dockerRun(ctx, dirs, uidGid, scanName,
                     config == null ? null : config.getRemote(), names);
             scan.add(image);
@@ -637,7 +655,7 @@ public class DastScanBuilder extends Builder implements SimpleBuildStep {
         o.timeoutSeconds = (budget > 0 ? budget : 600) + 1800;
         o.queueTimeoutSeconds = effectiveQueueTimeoutSeconds();
 
-        String name = ShadownetDockerTool.containerName(run, "remote");
+        String name = ShadownetDockerTool.containerName(run, "remote", dirs.id);
         ArgumentListBuilder remote = ShadownetDockerTool.dockerRun(ctx, dirs, uidGid, name,
                 config == null ? null : config.getRemote(), names);
         remote.add(image);

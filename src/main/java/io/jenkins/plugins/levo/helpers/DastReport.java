@@ -48,6 +48,7 @@ public final class DastReport {
 
     private final String scanId;
     private final String targetUrl;
+    private final String status;
     private final int total;
     private final Map<String, Integer> bySeverity;
     private final List<Finding> findings;
@@ -79,9 +80,10 @@ public final class DastReport {
         }
     }
 
-    private DastReport(String scanId, String targetUrl, int total, Map<String, Integer> bySeverity, List<Finding> findings) {
+    private DastReport(String scanId, String targetUrl, String status, int total, Map<String, Integer> bySeverity, List<Finding> findings) {
         this.scanId = scanId;
         this.targetUrl = targetUrl;
+        this.status = status;
         this.total = total;
         this.bySeverity = bySeverity;
         this.findings = findings;
@@ -153,7 +155,9 @@ public final class DastReport {
             total = counted;
         }
         String scanId = hasScanId ? rawScanId : "";
-        return new DastReport(scanId, root.optString("target_url", ""), total,
+        String rawStatus = root.optString("status", "");
+        String status = "null".equals(rawStatus) ? "" : rawStatus.trim().toLowerCase(Locale.ROOT);
+        return new DastReport(scanId, root.optString("target_url", ""), status, total,
                 Collections.unmodifiableMap(counts), Collections.unmodifiableList(findings));
     }
 
@@ -165,6 +169,22 @@ public final class DastReport {
     @NonNull
     public String getTargetUrl() {
         return targetUrl;
+    }
+
+    /** The scan's {@code status}, lower case; empty when the report has none. */
+    @NonNull
+    public String getStatus() {
+        return status;
+    }
+
+    /** The scan ran to the end: {@code completed}, or no status at all (reports that predate the field). */
+    public boolean isCompleted() {
+        return status.isEmpty() || "completed".equals(status);
+    }
+
+    /** The scan stopped at its own time budget: its findings are real but incomplete. */
+    public boolean isTimedOut() {
+        return "timeout".equals(status);
     }
 
     public int getTotal() {

@@ -223,11 +223,103 @@ class DastScanBuilderTest {
         j.assertLogContains("Result          PASS", run);
     }
 
+    /** report-clean.json with its status replaced, written next to the other fixtures. */
+    private void reportWithStatus(String name, String status) throws IOException {
+        String clean = Files.readString(fakeHome.resolve("report-clean.json"));
+        assertTrue(clean.contains("\"status\": \"completed\""), "fixture shape changed");
+        Files.writeString(fakeHome.resolve(name), clean.replace("\"status\": \"completed\"", "\"status\": \"" + status + "\""));
+    }
+
     @Test
-    void partialReportFromFailedScanIsStillEvaluated() throws Exception {
-        scenario("SCAN_REPORT=$HOME/report-clean.json", "SCAN_EXIT=1");
-        FreeStyleBuild run = j.buildAndAssertSuccess(project(agentStep()));
-        j.assertLogContains("evaluating the (possibly partial) report", run);
+    void failedScanWithAReportFailsTheBuild() throws Exception {
+        // shadownet scan writes a status:"failed" report with no findings and exits 1 when the scan errors out.
+        reportWithStatus("report-failed.json", "failed");
+        scenario("SCAN_REPORT=$HOME/report-failed.json", "SCAN_EXIT=1");
+        FreeStyleProject p = project(agentStep());
+        FreeStyleBuild run = j.buildAndAssertStatus(Result.FAILURE, p);
+        j.assertLogContains("The scan did not complete: the scanner exited with code 1", run);
+        j.assertLogNotContains("Result          PASS", run);
+        assertTrue(j.jenkins.getWorkspaceFor(p).child("levo-dast-reports/junit.xml").exists(), "JUnit still written");
+    }
+
+    @Test
+    void nonCompletedStatusFailsEvenWithExitZero() throws Exception {
+        for (String status : new String[] {"failed", "stopped", "cancelled", "something-new"}) {
+            reportWithStatus("report-" + status + ".json", status);
+            scenario("SCAN_REPORT=$HOME/report-" + status + ".json");
+            FreeStyleProject p = j.createFreeStyleProject("status " + status);
+            p.getBuildersList().add(agentStep());
+            FreeStyleBuild run = j.buildAndAssertStatus(Result.FAILURE, p);
+            j.assertLogContains("the scan ended with status '" + status + "'", run);
+        }
+    }
+
+    @Test
+    void scanThatHitItsOwnTimeBudgetIsUnstable() throws Exception {
+        // With a SaaS reporter (always the case after shadownet login) a timed-out scan exits 0.
+        reportWithStatus("report-timeout.json", "timeout");
+        scenario("SCAN_REPORT=$HOME/report-timeout.json");
+        FreeStyleBuild run = j.buildAndAssertStatus(Result.UNSTABLE, project(agentStep()));
+        j.assertLogContains("The scan stopped at its time budget", run);
+    }
+
+    @Test
+    void timedOutScanWithFindingsAtTheGateStillFails() throws Exception {
+        String mixed = Files.readString(fakeHome.resolve("report-mixed.json"));
+        Files.writeString(fakeHome.resolve("report-mixed-timeout.json"),
+                mixed.replace("\"status\": \"completed\"", "\"status\": \"timeout\""));
+        scenario("SCAN_REPORT=$HOME/report-mixed-timeout.json");
+        DastScanBuilder b = agentStep();
+        b.setFailSeverity("critical");
+        FreeStyleBuild run = j.buildAndAssertStatus(Result.FAILURE, project(b));
+        j.assertLogContains("1 finding(s) at or above 'critical'", run);
+    }
+
+    @Test
+    void levoHostedCancelledReportWithUnexpectedExitFails() throws Exception {
+        // E.g. the plugin's own wait ran out (or docker killed the container): remote-scan cancels the scan and
+        // writes a status:"cancelled" report with zero counts. That must never read as a clean pass.
+        reportWithStatus("report-cancelled.json", "cancelled");
+        for (String exit : new String[] {"0", "1", "137"}) {
+            scenario("REMOTE_REPORT=$HOME/report-cancelled.json", "REMOTE_EXIT=" + exit);
+            DastScanBuilder b = agentStep();
+            b.setExecutionMode("levo");
+            FreeStyleProject p = j.createFreeStyleProject("levo exit " + exit);
+            p.getBuildersList().add(b);
+            FreeStyleBuild run = j.buildAndAssertStatus(Result.FAILURE, p);
+            j.assertLogContains("The scan did not complete", run);
+        }
+    }
+
+    @Test
+    void symlinkedReportsFolderIsReplacedNotFollowed() throws Exception {
+        scenario("SCAN_REPORT=$HOME/report-clean.json");
+        FreeStyleProject p = project(agentStep());
+        Path outside = Files.createDirectories(tmp.resolve("outside"));
+        Files.writeString(outside.resolve("keep.txt"), "must survive");
+        Path ws = Path.of(j.jenkins.getWorkspaceFor(p).getRemote());
+        Files.createDirectories(ws);
+        Files.createSymbolicLink(ws.resolve("levo-dast-reports"), outside);
+        j.buildAndAssertSuccess(p);
+        assertEquals("must survive", Files.readString(outside.resolve("keep.txt")));
+        assertFalse(Files.exists(outside.resolve("scan-report.json")), "report written through the link");
+        assertFalse(Files.isSymbolicLink(ws.resolve("levo-dast-reports")));
+        assertTrue(Files.exists(ws.resolve("levo-dast-reports/scan-report.json")));
+    }
+
+    @Test
+    void eachStepInvocationGetsItsOwnFolderAndContainerNames() throws Exception {
+        FreeStyleProject p = j.createFreeStyleProject("same job");
+        FreeStyleBuild b = j.buildAndAssertSuccess(p);
+        FilePath ws = j.jenkins.getWorkspaceFor(p);
+        ShadownetDockerTool.Dirs first = ShadownetDockerTool.prepareDirs(ws, b);
+        ShadownetDockerTool.Dirs second = ShadownetDockerTool.prepareDirs(ws, b);
+        assertFalse(first.id.equals(second.id));
+        assertFalse(first.home.getRemote().equals(second.home.getRemote()));
+        // Preparing the second must not wipe the first one's login folder.
+        assertTrue(first.home.child(".config").child("configstore").exists());
+        assertFalse(ShadownetDockerTool.containerName(b, "scan", first.id)
+                .equals(ShadownetDockerTool.containerName(b, "scan", second.id)));
     }
 
     @Test
@@ -566,10 +658,10 @@ class DastScanBuilderTest {
     void containerNamesAreDockerSafe() throws Exception {
         FreeStyleProject p = j.createFreeStyleProject("A very-odd job name with spaces and ünïcode and it is long long long");
         FreeStyleBuild b = j.buildAndAssertSuccess(p);
-        String n = ShadownetDockerTool.containerName(b, "scan");
+        String n = ShadownetDockerTool.containerName(b, "scan", "0123456789ab");
         assertTrue(n.matches("[a-zA-Z0-9][a-zA-Z0-9_.-]*"), n);
         assertTrue(n.length() <= 63, n);
-        assertTrue(n.endsWith("-scan-1"), n);
+        assertTrue(n.endsWith("-scan-1-0123456789ab"), n);
         assertEquals(StandardCharsets.UTF_8, StandardCharsets.UTF_8);
     }
 }
